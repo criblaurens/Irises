@@ -344,9 +344,13 @@ import type { StoredMessage, UserProfile } from '../../db/types.js';
  * Then **+932**, punctuation runs (197,397 → 198,329), policy.ts and Context.md: punctuation stretches
  * like letters do, each shape carrying its own tone, picked fresh each time and rare; the period rule
  * now bans only the lone closing period, so a run of marks stays.
+ *
+ * Then **+1,002**, thread before turn (198,329 → 199,331), policy.ts: a message is read inside the
+ * thread it lands in, with the clock as the dial; the open thing with most at stake leads, a change of
+ * subject never closes it, and a reaction to her reply is read as being about that reply.
  */
-const CORPUS_CHARS = 198_329;
-const CORPUS_SHA256 = 'c57a84d5813af618cfcb571c65cb8e48396c451dbdecce500a81542ca8eb3feb';
+const CORPUS_CHARS = 199_331;
+const CORPUS_SHA256 = '6e1c8dfeae7c9ec32fd70fb8e9dd3dc6926e52ab2ffa8fecbb2f5962cbcb9696';
 
 const sha256 = (s: string) => createHash('sha256').update(s, 'utf8').digest('hex');
 
