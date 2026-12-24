@@ -349,8 +349,8 @@ import type { StoredMessage, UserProfile } from '../../db/types.js';
  * thread it lands in, with the clock as the dial; the open thing with most at stake leads, a change of
  * subject never closes it, and a reaction to her reply is read as being about that reply.
  */
-const CORPUS_CHARS = 199_331;
-const CORPUS_SHA256 = '6e1c8dfeae7c9ec32fd70fb8e9dd3dc6926e52ab2ffa8fecbb2f5962cbcb9696';
+const CORPUS_CHARS = 199_805;
+const CORPUS_SHA256 = 'e854c4d7f9ed3691fd696179e5a3854813359a53ceaafb2c115cf95aa9d11ab7';
 
 const sha256 = (s: string) => createHash('sha256').update(s, 'utf8').digest('hex');
 

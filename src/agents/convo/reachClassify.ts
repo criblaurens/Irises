@@ -25,6 +25,11 @@ export const REACH_CLASSIFY_PROMPT = [
   'unclear — you cannot tell.',
 ].join('\n');
 
+/** Extra sentence for a turn whose attachment is already natively in front of Convo. Without it the
+ *  judge reads "the contents of a file they sent" as reach and the routing floor force-delegates a
+ *  question Convo just answered from the file it can already see. */
+export const REACH_CLASSIFY_MEDIA_NOTE = 'Attachment media on this message (photos, audio, video, documents) is already in front of the assistant — reading or describing it is NOT reach. Judge only whether answering the rest of the message needs something outside it.';
+
 export const REACH_CLASSIFY_MAX_TOKENS = 5;
 export const REACH_CLASSIFY_TIMEOUT_MS = 6_000;
 export const REACH_CLASSIFY_CACHE_MAX = 500;
@@ -38,10 +43,20 @@ export interface ReachCtx {
   llm?: typeof callLLM;
   /** Test seam: production omits it and gets REACH_CLASSIFY_TIMEOUT_MS. */
   timeoutMs?: number;
+  /** This turn's attachments are already visible to Convo (native block / transcript / decoded doc).
+   *  The judge then treats reading the attachment as in-hand, not as reach. */
+  hasAttachedMedia?: boolean;
 }
 
 export function reachCacheKey(text: string): string {
   return (text ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+/** Media-aware verdicts live in a separate cache namespace: the same words can need reach in a
+ *  text turn ("read the pdf in my downloads") and not need it when the photo is already attached. */
+function keyFor(ctx: ReachCtx, text: string): string {
+  const key = reachCacheKey(text);
+  return ctx.hasAttachedMedia ? `media|${key}` : key;
 }
 
 export function readReachWord(text: string | null | undefined): ReachVerdict {
@@ -87,7 +102,7 @@ function runClassify(ctx: ReachCtx, text: string, key: string): Promise<ReachVer
       const res = await deadline((ctx.llm ?? callLLM)({
         role: 'classify',
         maxTokens: REACH_CLASSIFY_MAX_TOKENS,
-        system: REACH_CLASSIFY_PROMPT,
+        system: ctx.hasAttachedMedia ? `${REACH_CLASSIFY_PROMPT}\n${REACH_CLASSIFY_MEDIA_NOTE}` : REACH_CLASSIFY_PROMPT,
         messages: [{ role: 'user', content: wrapPrompt(dataTag('message', text)) }],
         trace: { chatId: ctx.chatId, handle: ctx.handle, label: 'reach:classify_call' },
       }), ctx.timeoutMs ?? REACH_CLASSIFY_TIMEOUT_MS);
@@ -112,28 +127,29 @@ function runClassify(ctx: ReachCtx, text: string, key: string): Promise<ReachVer
  *  no lane to read it with. */
 export function warmReachClassify(ctx: ReachCtx, text: string): void {
   if (override) return;
-  const key = reachCacheKey(text);
-  if (!key || cache.has(key) || inflight.has(key)) return;
+  if (!reachCacheKey(text)) return;
+  const key = keyFor(ctx, text);
+  if (cache.has(key) || inflight.has(key)) return;
   if (!ctx.llm && !anyLaneConfigured()) return;
   void runClassify(ctx, text, key);
 }
 
 /** The verdict if it is already known, `undefined` while a call is still out. Never waits. */
-export function peekReachVerdict(text: string): ReachVerdict | undefined {
+export function peekReachVerdict(text: string, hasAttachedMedia = false): ReachVerdict | undefined {
   if (override) return override(text);
-  const key = reachCacheKey(text);
-  if (!key) return 'failed';
+  const key = keyFor({ chatId: '', hasAttachedMedia }, text);
+  if (!reachCacheKey(text)) return 'failed';
   const hit = cache.get(key);
   if (hit !== undefined) return hit;
-  if (inflight.has(key)) return undefined;
+  if (inflight.get(key)) return undefined;
   return anyLaneConfigured() ? undefined : 'failed';
 }
 
 /** The verdict, awaiting a call in flight or making one. Never throws. */
 export async function readReachVerdict(ctx: ReachCtx, text: string): Promise<ReachVerdict> {
   if (override) return override(text);
-  const key = reachCacheKey(text);
-  if (!key) return 'failed';
+  if (!reachCacheKey(text)) return 'failed';
+  const key = keyFor(ctx, text);
   const hit = cache.get(key);
   if (hit !== undefined) return hit;
   const running = inflight.get(key);
@@ -156,8 +172,8 @@ export async function turnNeedsReach(ctx: ReachCtx, text: string, judgeText: str
 
 /** The early-emit pre-check's reading of the same verdict, without waiting: a verdict still out
  *  counts as flagged, so a turn the gate might yet force never streams its draft early. */
-export function reachFlagged(text: string, judgeText: string = text): boolean {
+export function reachFlagged(text: string, judgeText: string = text, hasAttachedMedia = false): boolean {
   if (needsGrounding(text) === 'yes') return true;
-  const verdict = peekReachVerdict(judgeText);
+  const verdict = peekReachVerdict(judgeText, hasAttachedMedia);
   return verdict === undefined || verdict === 'reach';
 }

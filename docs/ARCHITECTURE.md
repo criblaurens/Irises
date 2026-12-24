@@ -43,7 +43,7 @@ She speaks through four prompts and no more. Each renders the *same* personality
 
 | Surface | Speaks when | What it sees |
 |---------|-------------|--------------|
-| **Convo** — `agents/convo` | every live message | the full prompt: memory stack, affect directives, the thread on deck, the transcript. **Single-shot** — it never sees a tool result, so it cannot loop |
+| **Convo** — `agents/convo` | every live message | the full prompt: memory stack, affect directives, the thread on deck, the transcript, and — when the turn carries media — verified image/audio/video/document blocks attached to the message itself (a media lane/model reads them natively; no delegation is needed just to look). **Single-shot** — it never sees a tool result, so it cannot loop |
 | **Ops** — `agents/ops` | Convo delegates | none of the persona. It writes a *brief* for the engine and reads back a fixed `ANSWER / SOURCE / ACTIONS / FLAGS` contract |
 | **Composer** — `agents/composerCore` | an engine result or a push lands | the persona, a short voice-only window, and the result to relay — faithfully, in her words |
 | **Fallfirm** — `agents/fallfirm` | a holding beat, a confirmation, a failure | the persona and the outcome. Under it sits `fallfirmFloor()`, the last hardcoded user-facing copy in the repo |

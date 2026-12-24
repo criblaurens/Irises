@@ -703,6 +703,18 @@ function runOn(provider: LlmProvider, req: LlmRequest): Promise<LlmResult> {
   return callOpenAICompatible(req, provider);
 }
 
+/** The model a lane dispatch should send. A per-lane override wins; otherwise the primary leg
+ *  honors `modelOverride` while a fallback leg uses its role's own model for that provider — a
+ *  provider override's slug must never be replayed on the other lane (e.g. an OpenRouter media
+ *  model hitting Anthropic) and a per-lane map lets a media turn name the media model for each
+ *  lane independently. */
+function laneRequest(req: LlmRequest, provider: LlmProvider, primary: LlmProvider): LlmRequest {
+  const modelOverride = req.modelOverrides?.[provider] ?? (provider === primary ? req.modelOverride : undefined);
+  if (modelOverride === req.modelOverride) return req;
+  const { modelOverride: _drop, ...rest } = req;
+  return modelOverride ? { ...rest, modelOverride } : rest;
+}
+
 /** The VOICE roles: every call that sits on a live turn — Convo, the composer (which runs on the
  *  convo role), the classify lane and Fallfirm. `ops` is deliberately absent: a deep-work role call
  *  is a research run bounded by the orchestrator's own per-leg deadline (agents/orchestrator.ts),
@@ -861,13 +873,14 @@ export async function callLLM(req: LlmRequest, run: LaneRunner = runOn): Promise
   const start = Date.now();
   const primary: LlmProvider = req.providerOverride ?? PROVIDERS[req.role];
   const fallback: LlmProvider | undefined = FALLBACK_ORDER[primary].find(p => isLaneConfigured(p));
+  const primaryLaneReq = laneRequest(req, primary, primary);
   // No lane at all for this role: fail fast, before the budget gate and before any dispatch, with
   // both env vars named. Config precedes cost — and dispatching either lane could only produce an
   // SDK auth error from deep inside a request, which reads as provider trouble rather than as the
   // missing key it is.
   if (!isLaneConfigured(primary) && !fallback) {
     const err = noLaneConfiguredError(req.role);
-    recordLlmError(req, primary, err, start);
+    recordLlmError(primaryLaneReq, primary, err, start);
     throw err;
   }
   // The cap sent to the PRIMARY lane, and (separately) the cap that actually produced the result —
@@ -883,7 +896,7 @@ export async function callLLM(req: LlmRequest, run: LaneRunner = runOn): Promise
   try {
     await checkCallBudgets(req);
   } catch (err) {
-    recordLlmError(req, primary, err, start);
+    recordLlmError(primaryLaneReq, primary, err, start);
     throw err;
   }
   // Cross-provider fallback would re-parse any PDF with the OTHER provider's engine (Anthropic
@@ -899,7 +912,7 @@ export async function callLLM(req: LlmRequest, run: LaneRunner = runOn): Promise
   // 'unconfigured' is the third reason and the only one that logs: the lane has no key, so
   // attempting it can produce nothing but an auth error (see the skip branch below).
   const fallbackBlocked: 'document' | 'media' | 'unconfigured' | null =
-    hasDocument(req) && !req.allowDocumentFallback ? 'document'
+    hasDocument(req) && (!req.allowDocumentFallback || fallback === 'openai') ? 'document'
       : hasNativeMedia(req) ? 'media'
         : !fallback ? 'unconfigured'
           : null;
@@ -911,8 +924,8 @@ export async function callLLM(req: LlmRequest, run: LaneRunner = runOn): Promise
   let deltasOut = false;
   const sink = req.onTextDelta;
   const primaryReq: LlmRequest = sink
-    ? { ...req, onTextDelta: (delta: string) => { deltasOut = true; sink(delta); } }
-    : req;
+    ? { ...primaryLaneReq, onTextDelta: (delta: string) => { deltasOut = true; sink(delta); } }
+    : primaryLaneReq;
 
   let result: LlmResult;
   let fellBack = false;
@@ -923,7 +936,7 @@ export async function callLLM(req: LlmRequest, run: LaneRunner = runOn): Promise
     // to sniff (Anthropic's APIUserAbortError never sets .name, so it reads as a generic Error).
     // A cancelled call must never re-bill on the other lane.
     if (req.signal?.aborted) {
-      recordLlmError(req, primary, err, start);
+      recordLlmError(primaryLaneReq, primary, err, start);
       throw err;
     }
     if (!fallbackBlocked && !deltasOut && fallback && shouldFallback(err, fallback)) {
@@ -935,7 +948,8 @@ export async function callLLM(req: LlmRequest, run: LaneRunner = runOn): Promise
       // really grow — a call already at its ceiling gets the same number back.
       const starved = isStarvedError(err);
       const retryMaxTokens = starved ? bumpStarvedBudget(maxTokensSent, MAX_TOKENS[req.role]) : undefined;
-      const fbReq = retryMaxTokens !== undefined ? { ...req, maxTokens: retryMaxTokens } : req;
+      const fallbackBase = laneRequest(req, fallback, primary);
+      const fbReq = retryMaxTokens !== undefined ? { ...fallbackBase, maxTokens: retryMaxTokens } : fallbackBase;
       // Make the lane switch visible: it shows in the orchestration graph and feeds
       // the health overview's fallback counter (console.warn alone hid every one).
       record({
@@ -993,7 +1007,7 @@ export async function callLLM(req: LlmRequest, run: LaneRunner = runOn): Promise
           trace: false,
         });
       }
-      recordLlmError(req, primary, err, start);
+      recordLlmError(primaryLaneReq, primary, err, start);
       throw err;
     }
   }

@@ -86,6 +86,20 @@ test('a turn needs reach on a link or path without a call, and otherwise only on
   }
 });
 
+test('a media-aware verdict uses its own prompt wording and cache namespace', async () => {
+  const { readReachVerdict } = await import('./reachClassify.js');
+  const systems: string[] = [];
+  const llm = (async (req: { system?: string }) => {
+    systems.push(String(req.system ?? ''));
+    return { text: 'none', toolCalls: [], stopReason: 'end_turn', truncated: false, provider: 'openrouter', model: 't' };
+  }) as unknown as Llm;
+  assert.equal(await readReachVerdict({ chatId: 'c', llm, hasAttachedMedia: true }, 'read this'), 'none');
+  assert.match(systems[0], /reading or describing it is NOT reach/);
+  assert.equal(await readReachVerdict({ chatId: 'c', llm }, 'read this'), 'none');
+  assert.equal(systems.length, 2, 'the media-aware reading is cached separately from the text-only one');
+  assert.doesNotMatch(systems[1], /reading or describing it is NOT reach/);
+});
+
 test('the early-emit reading counts a verdict still out as flagged, so a turn the gate may force never streams', async () => {
   const { reachFlagged } = await import('./reachClassify.js');
   let release!: () => void;

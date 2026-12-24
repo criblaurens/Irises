@@ -139,9 +139,11 @@ import type { TurnSupersede } from '../../state/liveTurn.js';
 
 // ── Shared Convo types & logic ──────────────────────────────────────────────
 // The front-line chat surface (voice, tools, tool-result handling) lives here for the Convo agent
-// (convo/client.ts). Convo is the ONLY front line — a text model that adaptively delegates deep
-// work (research, email, files the user texted) to the ENGINE via delegate_to_ops. It never opens
-// attachments itself; a bracketed [they attached …] note tells it a file exists so it delegates.
+// (convo/client.ts). Convo is the ONLY front line — it reads text and media natively (photos,
+// audio/video, PDFs and documents arrive as content blocks through mediaInput.ts) and adaptively
+// delegates deep work (research, email, code, deeper work over a file) to the ENGINE via
+// delegate_to_ops. It opens what is in front of it itself; a bracketed [they attached …] note
+// states what loaded, what didn't, and what this turn could not open.
 
 export type StandardReactionType = 'love' | 'like' | 'dislike' | 'laugh' | 'emphasize' | 'question';
 export type ReactionType = StandardReactionType | 'custom';
@@ -3610,10 +3612,12 @@ async function dispatchToolCalls(calls: LlmToolCall[], effects: TurnEffects, ctx
       } else if (input.key) await setPreference(handle, String(input.key), input.value);
     } else if (call.name === 'delegate_to_ops' && chatContext?.senderHandle) {
       // One delegation per turn wins (deterministic first-wins). delegatedTask is a single slot;
-      // without this guard a turn that emits BOTH a delegate_to_ops and a delegate_to_mm would build
-      // two tasks and silently drop whichever came first, leaving a holding promise nothing keeps.
-      // A NEW file always goes through delegate_to_mm first (the fast look); research that refers
-      // back to an already-seen file is THIS tool with media_scope "earlier" — Ops re-opens it.
+      // without this guard a turn that emits two delegate_to_ops calls would build two tasks and
+      // silently drop whichever came first, leaving a holding promise nothing keeps. Files on this
+      // message are already in front of Convo natively; this tool receives one (media_scope
+      // "this_turn") only for deeper work over it (research, code, a produced artifact) or when the
+      // note says this turn could not open it. Research that refers back to an already-seen file is
+      // THIS tool with media_scope "earlier" — Ops re-opens it.
       // A PARKED action holds the same single slot: it is a delegation that happened, waiting on a
       // yes, so a second call this turn would park a second row and ask about only one of them.
       if (effects.delegatedTask || effects.parkedApproval) continue;
@@ -3669,11 +3673,12 @@ async function dispatchToolCalls(calls: LlmToolCall[], effects: TurnEffects, ctx
       }
       // Attach the chat file(s) the research is grounded in, so Ops can open them itself
       // (read_chat_attachment). Default: this turn's attachments ride along automatically (a safety
-      // net — new files normally route through delegate_to_mm first); media_scope 'earlier' recalls
-      // the 24h stash (the "yes, check it" follow-up after a file read + dangle); 'none' opts out for
-      // research unrelated to a file the same message happens to carry. An empty recall does NOT
-      // kill the delegation — the research may stand alone — but the brief tells Ops the file is
-      // gone so it answers honestly and asks for a resend if the file itself is essential.
+      // net — the same file Convo already read natively is handed to the engine for the deeper work);
+      // media_scope 'earlier' recalls the 24h stash (the "yes, check it" follow-up after a file read
+      // + dangle); 'none' opts out for research unrelated to a file the same message happens to
+      // carry. An empty recall does NOT kill the delegation — the research may stand alone — but the
+      // brief tells Ops the file is gone so it answers honestly and asks for a resend if the file
+      // itself is essential.
       const opsMediaScope = String(input.media_scope ?? '');
       let opsMedia: IncomingMedia | undefined;
       let opsRecalledAgeMs: number | undefined;
@@ -3927,8 +3932,9 @@ async function dispatchToolCalls(calls: LlmToolCall[], effects: TurnEffects, ctx
 /**
  * Process an LLM result into a ChatResponse: fold text, run every tool call (reactions,
  * remember_user, delegate_to_ops, scheduling, directives), apply the never-go-silent fallbacks,
- * and persist history + refresh the dossier. `media` is this turn's attachments — the delegate
- * handler forwards them to the engine (media_scope "this_turn") or recalls the stashed earlier file
+ * and persist history + refresh the dossier. `media` is this turn's attachments — Convo reads them
+ * natively through mediaInput.ts; the delegate handler also forwards them to the engine
+ * (media_scope "this_turn") when the ask needs deeper work, or recalls the stashed earlier file
  * (media_scope "earlier").
  */
 export async function processConvoResult(args: {
@@ -3961,6 +3967,10 @@ export async function processConvoResult(args: {
   // The turn's convo-call count (ConvoCallBudget), handed down by whichever pass recursed, never by
   // an outside caller: the first pass makes it, counting its own draft.
   callBudget?: ConvoCallBudget;
+  /** True when this turn's attachment content is actually visible to Convo (attached block, decoded
+   *  document text, or a voice transcript). The routing gate's reach judge then treats reading the
+   *  attachment as in-hand rather than as reach, so a native media answer is not force-delegated. */
+  mediaGrounded?: boolean;
   // True when an EARLIER pass of this same user-visible turn already spent its one corrective
   // re-ask (either guard's). Set by whichever pass recursed, never by an outside caller. The quiet
   // guard on this pass then evaluates and reports as usual — it is the shipping reply, so somebody
@@ -4795,8 +4805,12 @@ export async function processConvoResult(args: {
     // Does this turn need reach she lacks? A link or a path says so outright; otherwise the reach
     // judge decides (convo/reachClassify.ts), warmed at the door so its verdict is already here.
     // Anything short of a confident `reach` is her call, and the gate stands down.
-    const reach = await turnNeedsReach({ chatId, handle }, lastUser, args.typedText ?? lastUser);
-    if (!reach.needs) {
+    const mediaGroundedNow = args.mediaGrounded ?? hasMedia(media);
+    const reach = await turnNeedsReach({ chatId, handle, hasAttachedMedia: mediaGroundedNow }, lastUser, args.typedText ?? lastUser);
+    // A confident judge `reach` on a turn whose attachment is already visible to Convo is the file
+    // the ask is about, not a look-up: stand down deterministically so a native media answer is
+    // never discarded for a delegation round trip. A structural link or named path still forces.
+    if (!reach.needs || (mediaGroundedNow && reach.reach !== 'structural')) {
       decision = 'not_needed';
     } else if (alreadyRunning || isDuplicateDelegation(chatId, 'general', lastUser) === 'in_flight') {
       decision = 'skipped_in_flight';

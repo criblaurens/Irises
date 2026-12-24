@@ -63,6 +63,12 @@ export interface LlmRequest {
   enableWebSearch?: boolean; // Anthropic native web_search OR OpenRouter's openrouter:web_search server tool
   webSearchMaxUses?: number; // cap searches per request on BOTH lanes (Anthropic max_uses; OpenRouter parameters.max_uses + max_tool_calls). Default 3 — uncapped server-side search is billed as prompt tokens.
   modelOverride?: string;
+  /** Per-lane model overrides for a request that may fall back to another provider. When present,
+   *  `modelOverrides[provider]` wins over `modelOverride` for the leg that actually runs; a lane
+   *  absent from this map uses its role's configured model (unless it is the primary lane, which
+   *  still honors `modelOverride`). Media turns use this so an OpenRouter media slug is never sent
+   *  to the Anthropic fallback lane (and the fallback is free to use its own multimodal slug). */
+  modelOverrides?: Partial<Record<LlmProvider, string>>;
   providerOverride?: LlmProvider; // force the primary provider for this call, ignoring the role default
   // Opt in to cross-provider fallback even when the request carries document blocks. Default is
   // false: the engine-swap concern (Anthropic vision vs OpenRouter file-parser producing subtly

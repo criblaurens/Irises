@@ -65,6 +65,8 @@
 | `CONVO_ROUTING_GATE_MEMORY_AWARE` | `off` makes that screen text-only again: it stops standing down for a data question she answered off something she already holds, and a delegation stops carrying what she holds to the engine (it rides beside the brief, in the task's own field, never inside it). Default on. |
 | `CONVO_HOOKS_ENABLED` | The idle-turn machinery: the idle gate, the hook selector and kill switch, the per-turn hooks section and its craft page, and the quiet re-ask. `off` removes the machinery, not the character (that is a branch). Default on. |
 | `CONVO_SHARE_TURNS_ENABLED` | The third turn shape. A message that hands her something and asks for nothing is a share, and she answers it as one, with at most one follow-up question her mood allows. `off` answers a share flat as a task, exactly as before. Subordinate to `CONVO_HOOKS_ENABLED`. Default on. |
+| `CONVO_MEDIA_INPUT` | Native multimodal input for Convo: photos, audio, video, PDFs and text documents are fetched, verified and attached to Convo's own message as content blocks (or transcribed / decoded as text, or reported honestly when they didn't load). A media turn routes to a lane/model that can read it (`CONVO_MEDIA_PROVIDER`, `CONVO_MEDIA_MODEL*`); no `delegate_to_ops` look is needed just to read a file. `off` restores the old text note + delegation path. Default on. |
+| `MEDIA_RECALL_TTL_MS` · `MEDIA_ACTIVE_CONTEXT_MS` | How long a later text follow-up can re-attach an earlier file natively (24h), and how long an ordinary follow-up question still refreshes it automatically (5m). Explicit references ("that photo", "zoom into the corner") resolve inside the TTL; past it she asks for a resend. |
 | `LEAF_EXAMPLES_EXTRA` | Not a switch: extra comma-separated tokens for the idle gate's English fast path, read at call time. Adding one only ever widens the free path; the classify layer still catches what the examples miss. Empty by default. |
 | `REFUSAL_FLOOR` | `off` disables the screen that catches a reply falsely claiming it can't reach something the engine can, and delegates instead. |
 | `MEMORY_PROVENANCE_ENABLED` | Stamp every durable fact `stated` \| `seeded` \| `inferred` so a guess is never cited as testimony. **Default off** — the one default-off switch in the focus set, because it changes what a memory file contains (the read side parses stamps either way). |
@@ -118,6 +120,7 @@ With **no engine** (the debug/standalone path) Irises falls back to its own ship
 | Role | Standalone default | Anthropic fallback |
 |------|-----------------|--------------------|
 | **Convo** — front line (and the Composer re-voice) | `openai/gpt-5.6-luna:nitro` | `claude-sonnet-5` |
+| **Convo media turn** — native image/audio/video/PDF input | `google/gemini-3.6-flash:nitro` (OpenRouter) | `claude-sonnet-5` (images/PDFs; audio/video stay OpenRouter) |
 | **Classify** — routing, preference screens, failure triage | `openai/gpt-5.6-luna:nitro` | `claude-sonnet-4-6` |
 | **Fallfirm** — holding beats + recovery voice | `openai/gpt-5.6-luna:nitro` | `claude-sonnet-4-6` |
 | **Transcribe** — voice memos *(never inherited — needs an audio model)* | `google/gemini-3.5-flash-lite:nitro` | *(OpenRouter only)* |

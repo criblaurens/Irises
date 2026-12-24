@@ -42,6 +42,7 @@ import { starvedRetryEnabled, reasoningDisableEnabled, llmCallTimeoutMs } from '
 import { browserLegBudgetMs, opsCancelEngineAbortEnabled, engineApprovalRelayEnabled } from '../src/agents/ops/engineBackend.js';
 import { leafExamplesExtra } from '../src/persona/idle.js';
 import { hooksEnabled, momentsEnabled, thesisEnabled, shareTurnsEnabled, selfEnabled, musingsEnabled, familiarityEnabled } from '../src/persona/featureFlags.js';
+import { mediaInputEnabled } from '../src/agents/convo/mediaInput.js';
 
 const REPO = process.cwd();
 const APP_ENV = readFileSync(join(REPO, 'deploy/app.env'), 'utf8');
@@ -82,6 +83,7 @@ const FLAGS: readonly FlagDoc[] = [
   // gets flipped in the wrong direction at 3am. Nothing about this row changed at the flip: it
   // reads the answer out of the parser, which is the whole reason it survives one.
   { name: 'CONVO_SHARE_TURNS_ENABLED', probe: () => onOff(shareTurnsEnabled()) },
+  { name: 'CONVO_MEDIA_INPUT', probe: () => onOff(mediaInputEnabled()) },
   // The familiarity mask ships the same way the share turn did: `off` while its series lands, `on`
   // from the commit that finishes it, both env files following the parser in that same commit.
   { name: 'CONVO_FAMILIARITY_ENABLED', probe: () => onOff(familiarityEnabled()) },

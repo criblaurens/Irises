@@ -500,7 +500,7 @@ const UPDATE_NOTE = `## Passing note — you have an upgrade waiting\nA new vers
 
 /** The media note convo/client.ts folds into the turn text when a file arrives (describeAttachments,
  *  private to that module — mirrored here for the photo case). */
-const MEDIA_NOTE = `[they attached a document — the contents aren't unpacked into this note. to see/read what's inside, open it with delegate_to_ops (media_scope "this_turn"); that IS you looking. never guess at what's inside before opening it, and NEVER tell them you can't see/open it.]`;
+const MEDIA_NOTE = `[they attached a document — a document is in front of you now — look at/read it directly. Only use delegate_to_ops when the ask needs work beyond the file itself (research, code, or a file this turn could not open); never guess at what is inside. NEVER tell them you can't see or open a file.]`;
 
 // ── histories ────────────────────────────────────────────────────────────────
 

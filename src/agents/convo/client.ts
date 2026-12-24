@@ -1,7 +1,9 @@
 import { callLLM } from '../../llm/callLLM.js';
+import { MODELS, PROVIDERS } from '../../llm/models.js';
 import { transcribeAudio } from '../../llm/transcribe.js';
 import { convoToolList } from './tools.js';
 import { rememberMedia } from './mediaRecall.js';
+import { prepareMediaTurn, mediaInputEnabled, type MediaIngestDeps } from './mediaInput.js';
 import { getPreference, ensureChatId, getForgetEpoch } from '../../db/repositories/memory.js';
 import { memoryHandle, isGroupHandle } from '../../memory/identity.js';
 import { getUserProfile } from '../../db/repositories/profiles.js';
@@ -96,16 +98,10 @@ export function updateNoteOpening(gapMs: number, historyRows: number): boolean {
 }
 
 /**
- * The Convo model doesn't receive the file bytes itself, so a media turn gets a bracketed text note
- * telling it a file arrived and to open it via a delegated look (its own eyes — see the attachments
- * craft page, convo/craft/attachments.md). The note is framed as "open it to look", NEVER "you can't
- * see it": Irises must never tell the user she can't see/read a file. Audio is folded in as a
- * transcript (the cheap fast path) UNLESS transcription failed, in which case the note flags the
- * voice memo for a listen. The note rides textToSend so it persists in history and the model sees it
- * every turn.
- *
- * Whether this note came back is ALSO the gate on that craft page (personaModules.ts), plumbed
- * through `craftFacts` at the assembler call below: the page and the note arrive together.
+ * Legacy (CONVO_MEDIA_INPUT=off) attachment note: the Convo model does not receive the raw file
+ * bytes, so the turn gets a bracketed text note telling it a file arrived and to open it through
+ * delegate_to_ops. Kept byte-identical as the kill-switch path; the default path is
+ * mediaInput.ts, which attaches the file natively and renders its own state-aware note.
  */
 function describeAttachments(media: IncomingMedia, opts: { transcriptionFailed: boolean }): string {
   const bits: string[] = [];
@@ -244,6 +240,8 @@ export async function chat(
    * handed to `turn.call` below, so the retry ladders use the fake too.
    */
   call?: (req: LlmRequest, stream?: ConvoStreamCommit) => Promise<LlmResult>,
+  /** Injectable media-intake edges for tests (fetch/transcribe/recall/env). Production passes none. */
+  mediaDeps?: MediaIngestDeps,
 ): Promise<ChatResponse> {
   const cmd = userMessage.toLowerCase().trim();
 
@@ -332,6 +330,19 @@ export async function chat(
   // runs beside the memory reads instead of after them, and awaited just before the prompt is built.
   // Never rejects, and never outlasts its budget: a slow engine reads as null, which renders nothing.
   const liveRemindersRead = liveRemindersFor(engine, chatId, chatContext?.senderHandle);
+
+  // Multimodal intake starts here so fetching/transcription runs beside the memory read batch
+  // instead of adding its latency after it. On the default path each attachment becomes a verified
+  // native block (or an honest lost/unviewable state); the route planner chooses the media lane
+  // and model. With CONVO_MEDIA_INPUT off the plan is null and the legacy note + delegate path runs.
+  const mediaInputOn = mediaInputEnabled();
+  const mediaPlanPromise = mediaInputOn
+    ? prepareMediaTurn({
+        media, text: userMessage.trim(), ...(handle ? { handle } : {}), chatId,
+        primary: { provider: PROVIDERS.convo, model: MODELS.convo[PROVIDERS.convo] },
+        ...(mediaDeps ? { deps: mediaDeps } : {}),
+      })
+    : null;
   // Whether an approval is parked on this sender, for the early-emit gate below: the same pref the
   // approval resolution reads after the call (convo/shared.ts parkedApprovalStanding). Started here so
   // it rides beside the memory batch instead of adding a round trip in front of the model call, and
@@ -430,11 +441,20 @@ export async function chat(
     circadian: computeCircadian(nowMs, userTz),
   };
 
-  // Transcribe audio (in parallel) and fold into the text — the cheap fast path for voice memos, so
-  // Convo answers them at text-model latency without a background file read.
-  const transcriptionResults = await Promise.all(media.audio.map(a => transcribeAudio(a.url, a.mimeType)));
-  const transcriptions = transcriptionResults.filter((t): t is string => Boolean(t));
-  const transcriptionFailed = transcriptionResults.some(t => !t);
+  // Multimodal intake result, awaited once the memory batch has also landed. The plan carries the
+  // native blocks, the state-aware note, audio transcripts and the lane route; the legacy path
+  // (flag off) transcribes + builds the old note exactly as before.
+  const mediaPlan = mediaPlanPromise ? await mediaPlanPromise : null;
+  let transcriptions: string[];
+  let legacyAttachNote = '';
+  if (mediaPlan) {
+    transcriptions = mediaPlan.transcripts;
+  } else {
+    // Transcribe audio (in parallel) and fold into the text — the cheap fast path for voice memos.
+    const transcriptionResults = await Promise.all(media.audio.map(a => transcribeAudio(a.url, a.mimeType)));
+    transcriptions = transcriptionResults.filter((t): t is string => Boolean(t));
+    legacyAttachNote = describeAttachments(media, { transcriptionFailed: transcriptionResults.some(t => !t) });
+  }
 
   let textToSend = userMessage.trim();
   if (transcriptions.length) {
@@ -452,12 +472,13 @@ export async function chat(
   // layer can read, which the gate calls work.
   const typedText = textToSend;
 
-  // The Convo model doesn't receive the raw image/video/doc bytes (or a memo whose transcription
-  // failed). A bracketed note tells it a file arrived and to open it via delegate_to_mm; on a
-  // caption-less media turn the note stands in as the whole message so the model still has something
-  // to act on. Framed as "open it to look", never "you can't see it" — Irises never disclaims sight.
-  const attachNote = describeAttachments(media, { transcriptionFailed });
+  // The state-aware note: what is actually in front of the model (native blocks, decoded document
+  // text, transcript) and what didn't load. On the legacy off path it is the old delegate note.
+  const attachNote = mediaPlan ? mediaPlan.note : legacyAttachNote;
   if (attachNote) textToSend = textToSend ? `${textToSend}\n\n${attachNote}` : attachNote;
+  // Whether the model will actually see attachment content this turn (drives the reach judge: a
+  // file already in front of Convo is not "reach" and must not be force-delegated).
+  const mediaGrounded = !!mediaPlan && mediaPlan.items.some(i => i.state === 'attached' || i.state === 'text');
 
   // If they tapped reply on an earlier message, fold that context into the message itself so it
   // persists in history and reaches the API — not just this turn's system prompt. Thread-aware:
@@ -488,8 +509,9 @@ export async function chat(
   const arrivedAt = chatContext?.arrivals?.[0]?.receivedAt ?? 0;
   const messages: LlmMessage[] = [
     ...formatHistory(history, chatContext?.isGroupChat ?? false, userTz),
-    // Text-only: Convo never ingests media natively — the engine opens files.
-    { role: 'user', timestamp: timestampLabel(arrivedAt > 0 ? arrivedAt : Date.now(), userTz) || undefined, content: textToSend || '...' },
+    // The last message carries verified media blocks + decoded document text when the intake plan
+    // produced them; otherwise it is the same string it always was.
+    { role: 'user', timestamp: timestampLabel(arrivedAt > 0 ? arrivedAt : Date.now(), userTz) || undefined, content: mediaPlan ? mediaPlan.contentFor(textToSend) : (textToSend || '...') },
   ];
 
   // Synchronous read of what Ops is working on for this chat RIGHT NOW (in-memory, race-free).
@@ -874,13 +896,13 @@ export async function chat(
   // below needs its verdict by the time the Convo call returns. `typedText`, never `textToSend`: the
   // tapped-reply tag and the attachment note are app metadata, and keying on them would miss the
   // door's reading and cost every tapped reply its early bubble.
-  warmReachClassify({ chatId, handle }, typedText);
+  warmReachClassify({ chatId, handle, hasAttachedMedia: mediaGrounded }, typedText);
   const earlySend = chatContext?.earlySend;
   const early = earlySend && streamArmed({
     enabled: streamOn,
     hasParkedApproval: await parkedRead,
     hookMode: hookDirective?.mode,
-    groundingFlagged: reachFlagged(textToSend, typedText),
+    groundingFlagged: reachFlagged(textToSend, typedText, mediaGrounded),
     isGroupChat,
     introOrFirstMove: !!introWeave,
     isBurst: (chatContext?.burstManifest?.length ?? 1) > 1,
@@ -888,6 +910,7 @@ export async function chat(
     ? armEarlySend(earlySend, textToSend, chatId, handle, (hookDirective?.mode ?? 'task') === 'task')
     : null;
 
+  const mediaRoute = mediaPlan?.requestRoute ?? null;
   const firstReq: LlmRequest = {
     role: 'convo',
     system,
@@ -900,6 +923,7 @@ export async function chat(
     jsonBubbles: true,   // force the schema-valid envelope at the API on BOTH providers
     toolsViaJson: true,  // tools are WRITTEN into that envelope (tool_calls), never sent natively
     messages: turnMessages,
+    ...(mediaRoute ?? {}),
     trace: { chatId, handle, label: 'convo' },
     // A newer text from the same sender aborts the draft while it is still only being written.
     signal: chatContext?.supersede?.signal,
@@ -954,14 +978,17 @@ export async function chat(
       }
     }
     const onScreen = early?.sent ?? [];
-    // Every pass after the draft is a model call of the same turn, so a newer text aborts it too.
+    // Every pass after the draft is a model call of the same turn, so a newer text aborts it too,
+    // and a media turn keeps its lane/model route on every corrective pass (not just the draft).
     const passBase = onScreen.length ? withOnScreenNote(call ?? callConvoLLM, onScreen) : call;
     const turnSignal = chatContext?.supersede?.signal;
-    const passCall: typeof call = turnSignal
-      ? (req, stream) => (passBase ?? callConvoLLM)({ ...req, signal: turnSignal }, stream)
-      : passBase;
+    const basePass = passBase ?? callConvoLLM;
+    const passCall: typeof call = (req, stream) => {
+      const routed = mediaRoute ? { ...req, ...mediaRoute } : req;
+      return basePass(turnSignal ? { ...routed, signal: turnSignal } : routed, stream);
+    };
     const result = await processConvoResult({
-      res, chatId, handle, chatContext, textToSend, typedText, history, media,
+      res, chatId, handle, chatContext, textToSend, typedText, history, media, mediaGrounded,
       // A pass that replaces the draft after part of it went out is told what is on their screen:
       // every such pass calls through `turn.call`, so it is wrapped here, once.
       turn: {
@@ -1036,11 +1063,29 @@ export async function chat(
         hits: renderedTurnFocusHits(hits).map(h => h.label),
       },
     });
-    // Stash this turn's media for a LATER text follow-up to recall (delegate_to_mm media_scope
-    // "earlier"). Written AFTER processConvoResult so an "earlier" recall THIS turn still resolves to
-    // the PRIOR file — writing it before would let a new-media turn that references an earlier file
-    // recall the file just sent. URLs + mimeTypes only; overwrites the last stash.
+    // Stash this turn's media for a LATER text follow-up to recall natively (or for a deeper
+    // delegate_to_ops media_scope "earlier" look). Written AFTER processConvoResult so an "earlier"
+    // recall THIS turn still resolves to the PRIOR file — writing it before would let a new-media
+    // turn that references an earlier file recall the file just sent. URLs + mimeTypes only;
+    // overwrites the last stash.
     if (handle && hasMedia(media)) void rememberMedia(handle, chatId, media);
+    if (mediaPlan && (mediaPlan.state !== 'none' || mediaPlan.attachmentNote)) {
+      const count = (state: string) => mediaPlan.items.filter(i => i.state === state).length;
+      record({
+        type: 'event', label: 'convo:media', chatId, handle,
+        detail: {
+          state: mediaPlan.state,
+          items: mediaPlan.items.length,
+          attached: count('attached'),
+          text: count('text'),
+          unviewable: count('unviewable'),
+          lost: count('lost'),
+          transcripts: mediaPlan.transcripts.length,
+          ...(mediaPlan.recalledAgeMs !== undefined ? { recalled: true } : {}),
+          ...(mediaPlan.route ? { route: mediaPlan.route.provider, model: mediaPlan.route.model, routeReason: mediaPlan.route.reason } : {}),
+        },
+      });
+    }
     return result;
   } catch (error) {
     // Replaced by a newer text: not a failure. The send boundary takes back this turn's rows.

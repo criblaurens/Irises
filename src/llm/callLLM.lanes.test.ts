@@ -161,6 +161,42 @@ test('three-lane fallback: openrouter primary, anthropic unconfigured, openai co
   assert.equal(result.provider, 'openai');
 });
 
+test('per-lane model overrides survive primary and fallback; a provider override slug is not replayed on the fallback lane', async () => {
+  setKeys({ OPENROUTER_API_KEY: 'sk-or', ANTHROPIC_API_KEY: 'sk-ant' });
+  const seen: Array<{ provider: LlmProvider; model?: string }> = [];
+  const result = await callLLM(req({
+    providerOverride: 'openrouter',
+    modelOverride: 'google/gemini-3.6-flash:nitro',
+    modelOverrides: { openrouter: 'google/gemini-3.6-flash:nitro', anthropic: 'claude-media' },
+  }), async (provider, request) => {
+    seen.push({ provider, model: request.modelOverride });
+    if (provider === 'openrouter') throw withStatus(503, 'upstream unavailable');
+    return ok(provider);
+  });
+  assert.deepEqual(seen, [
+    { provider: 'openrouter', model: 'google/gemini-3.6-flash:nitro' },
+    { provider: 'anthropic', model: 'claude-media' },
+  ]);
+  assert.equal(result.provider, 'anthropic');
+});
+
+test('without a per-lane map the fallback lane uses its role model, never the other provider slug', async () => {
+  setKeys({ OPENROUTER_API_KEY: 'sk-or', ANTHROPIC_API_KEY: 'sk-ant' });
+  const seen: Array<{ provider: LlmProvider; model?: string }> = [];
+  await callLLM(req({
+    providerOverride: 'openrouter',
+    modelOverride: 'google/gemini-3.6-flash:nitro',
+  }), async (provider, request) => {
+    seen.push({ provider, model: request.modelOverride });
+    if (provider === 'openrouter') throw withStatus(503, 'upstream unavailable');
+    return ok(provider);
+  });
+  assert.deepEqual(seen, [
+    { provider: 'openrouter', model: 'google/gemini-3.6-flash:nitro' },
+    { provider: 'anthropic', model: undefined },
+  ]);
+});
+
 test('a keyless fallback does not add a skip warn when the error was never fallbackable', async () => {
   // A 401 fails loud on its own (fallbackPolicy). The skip line is only about a salvage that the
   // missing key prevented — otherwise every hard failure would gain a second, misleading warn.

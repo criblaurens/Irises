@@ -1247,7 +1247,7 @@ function warmBurst(chatId: string, pending: PendingChat): void {
   // The reach judge reads every burst, not just the idle-shaped ones: the long, detailed ask the idle
   // gate skips is the one most likely to need reach. Warmed here so the verdict lands during the
   // settle, before the early-emit pre-check and the routing gate read it (convo/reachClassify.ts).
-  if (burstText) warmReachClassify({ chatId, handle: from }, burstText);
+  if (burstText && run.every(m => !hasMedia(m.media))) warmReachClassify({ chatId, handle: from }, burstText);
 }
 
 /**
