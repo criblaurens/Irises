@@ -12,6 +12,6 @@
     "noEmit": true,
     "rootDir": "."
   },
-  "include": ["scripts/**/*.ts"],
+  "include": ["scripts/**/*.ts", "src/types/**/*.d.ts"],
   "exclude": ["node_modules", "dist"]
 }

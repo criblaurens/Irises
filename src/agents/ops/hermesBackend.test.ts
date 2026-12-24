@@ -12,6 +12,7 @@ delete process.env.HERMES_SESSION_ROTATION;
 delete process.env.HERMES_RUN_TRANSPORT;
 
 import { test } from 'node:test';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { HermesBackend, hermesSessionKey, hermesSessionRotation, jobPrefix, legacyJobPrefix, reminderJobPrompt, parseReminderInstruction, shiftCronToEngineZone, shiftCronBetweenZones, inlineLocalImage, normalizeCapabilities, runsTransportEnabled, manifestSupportsRuns } from './hermesBackend.js';
 import { HERMES_TASK_HEADER, HERMES_ONBOARDING_MESSAGE, hermesOnboardingVersion } from './hermesDoctrine.js';
@@ -276,6 +277,16 @@ test('inlineLocalImage: a local path becomes a data: URL with the sniffed mime',
   assert.match((jpeg as { url: string }).url, /^data:image\/jpeg;base64,/);
   const sniffed = await inlineLocalImage({ url: '/tmp/x', mimeType: 'application/octet-stream' }, async () => JPEG);
   assert.match((sniffed as { url: string }).url, /^data:image\/jpeg;base64,/);
+});
+
+test('inlineLocalImage: a HEIC local image is converted to a JPEG data URL for the engine', async () => {
+  const heic = readFileSync('src/llm/testdata/tiny.heic');
+  const out = await inlineLocalImage({ url: '/var/cache/IMG_0001.HEIC', mimeType: 'image/heic', filename: 'IMG_0001.HEIC' }, async () => heic);
+  assert.ok('url' in out);
+  assert.match(out.url, /^data:image\/jpeg;base64,/);
+  const data = await inlineLocalImage({ url: 'data:image/heic;base64,' + heic.toString('base64'), mimeType: 'image/heic' }, async () => Buffer.alloc(0));
+  assert.ok('url' in data);
+  assert.match(data.url, /^data:image\/jpeg;base64,/);
 });
 
 test('inlineLocalImage: http(s)/data URLs pass straight through, unread', async () => {

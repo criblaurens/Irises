@@ -4,6 +4,7 @@ process.env.DATA_BACKEND = 'memory';
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { prepareMediaTurn, mediaInputEnabled } from './mediaInput.js';
 import { rememberMedia } from './mediaRecall.js';
 import type { IncomingMedia } from '../../webhook/types.js';
@@ -81,6 +82,35 @@ test('an attached image becomes a native image block and a direct-read note (no 
   assert.equal((content as { text?: string }[])[1].text, fullText);
   assert.equal(plan.route?.provider, 'anthropic');
   assert.equal(plan.requestRoute?.allowDocumentFallback, true);
+});
+
+test('a HEIC photo converts to JPEG before it becomes a native image block', async () => {
+  const heic = readFileSync('src/llm/testdata/tiny.heic');
+  const plan = await prepareMediaTurn({
+    media: media({ images: [{ url: 'iphone', mimeType: 'image/heic', filename: 'IMG_0001.HEIC' }] }),
+    text: 'what is this', chatId: 'c', primary: PRIMARY,
+    deps: deps({ iphone: { ok: true, media: { base64: heic.toString('base64'), mime: 'image/heic', bytes: heic.length } } }),
+  });
+  assert.equal(plan.state, 'native');
+  assert.equal(plan.items[0].state, 'attached');
+  assert.equal(plan.items[0].mimeType, 'image/jpeg');
+  const block = plan.blocks[0] as { type: string; url?: string; mimeType?: string };
+  assert.equal(block.type, 'image');
+  assert.equal(block.mimeType, 'image/jpeg');
+  assert.match(block.url ?? '', /^data:image\/jpeg;base64,/);
+  assert.match(plan.note, /^\[they attached a photo/);
+});
+
+test('an unreadable HEIC is lost honestly instead of attached broken', async () => {
+  const plan = await prepareMediaTurn({
+    media: media({ images: [{ url: 'bad', mimeType: 'image/heic', filename: 'bad.heic' }] }),
+    text: 'what is this', chatId: 'c', primary: PRIMARY,
+    deps: deps({ bad: { ok: true, media: { base64: Buffer.from('not heic').toString('base64'), mime: 'image/heic', bytes: 8 } } }),
+  });
+  assert.equal(plan.state, 'unavailable');
+  assert.equal(plan.items[0].state, 'lost');
+  assert.equal(plan.items[0].reason, 'unsupported');
+  assert.equal(plan.blocks.length, 0);
 });
 
 test('a video on a text-only primary routes to OpenRouter and attaches natively', async () => {

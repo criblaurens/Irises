@@ -30,6 +30,7 @@ import { fetchMediaDetailed, type FetchedMedia } from '../../llm/inlineMedia.js'
 import { formatFromMime, transcribeAudio } from '../../llm/transcribe.js';
 import { dataTag, neutralizeTagBreakouts } from '../../llm/promptTag.js';
 import { mediaRequestRoute, resolveMediaRoute, type MediaKind, type MediaRoutePlan } from '../../llm/mediaRoute.js';
+import { isHeicMime, looksLikeHeic, convertHeicToJpeg } from '../../llm/heic.js';
 import { decideMediaRecall, describeAge, describeMedia, MEDIA_RECALL_TTL_MS, recallMedia } from './mediaRecall.js';
 import { hasMedia, type ExtractedMedia, type IncomingMedia } from '../../webhook/types.js';
 import type { LlmContentBlock, LlmProvider } from '../../llm/types.js';
@@ -181,7 +182,8 @@ function resolveMime(fetchedMime: string, declaredMime: string, filename?: strin
 /** Sniff the common image signatures when a server sent octet-stream or no content-type. */
 function sniffImageMime(base64: string): string | null {
   try {
-    const buf = Buffer.from(base64.slice(0, 32), 'base64');
+    const buf = Buffer.from(base64.slice(0, 64), 'base64');
+    if (looksLikeHeic(buf)) return 'image/heic';
     if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
     if (buf.length >= 8 && buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png';
     if (buf.length >= 6 && buf.subarray(0, 4).toString('latin1') === 'GIF8') return 'image/gif';
@@ -424,18 +426,43 @@ export async function prepareMediaTurn(input: PrepareMediaTurnInput): Promise<Me
     let mime = resolveMime(fetched.media.mime, source.mimeType || DEFAULT_MIME[kind], source.filename);
 
     if (kind === 'image') {
+      let base64 = fetched.media.base64;
+      let bytes = fetched.media.bytes;
       if (!IMAGE_MIME.test(mime)) {
-        const sniffed = sniffImageMime(fetched.media.base64);
+        const sniffed = sniffImageMime(base64);
         if (sniffed) mime = sniffed;
       }
+      // HEIC/HEIF is an iPhone default and no provider accepts it as a content block: decode it
+      // once here and attach the JPEG instead. A corrupt/unreadable HEIC stays an honest lost item.
+      if (isHeicMime(mime)) {
+        try {
+          const jpeg = await convertHeicToJpeg(Buffer.from(base64, 'base64'));
+          const cap = Number(process.env.LLM_MAX_MEDIA_BYTES || 10 * 1024 * 1024);
+          if (!jpeg.length) {
+            items.push({ ...base, bytes, mimeType: mime, state: 'lost', reason: 'unsupported' });
+            continue;
+          }
+          if (jpeg.length > cap) {
+            items.push({ ...base, bytes: jpeg.length, mimeType: mime, state: 'lost', reason: 'oversize' });
+            continue;
+          }
+          base64 = jpeg.toString('base64');
+          bytes = jpeg.length;
+          mime = 'image/jpeg';
+        } catch (err) {
+          console.warn('[mediaInput] HEIC conversion failed:', String((err as Error)?.message ?? err).slice(0, 160));
+          items.push({ ...base, bytes, mimeType: mime, state: 'lost', reason: 'unsupported' });
+          continue;
+        }
+      }
       if (!IMAGE_MIME.test(mime)) {
-        items.push({ ...base, mimeType: mime, state: 'lost', reason: 'unsupported' });
+        items.push({ ...base, bytes, mimeType: mime, state: 'lost', reason: 'unsupported' });
       } else if (!route.capabilities.image) {
-        items.push({ ...base, mimeType: mime, state: 'unviewable', reason: 'unviewable' });
+        items.push({ ...base, bytes, mimeType: mime, state: 'unviewable', reason: 'unviewable' });
       } else {
-        const block: LlmContentBlock = { type: 'image', url: `data:${mime};base64,${fetched.media.base64}`, mimeType: mime };
+        const block: LlmContentBlock = { type: 'image', url: `data:${mime};base64,${base64}`, mimeType: mime };
         blocks.push(block);
-        items.push({ ...base, mimeType: mime, state: 'attached', block });
+        items.push({ ...base, bytes, mimeType: mime, state: 'attached', block });
       }
       continue;
     }

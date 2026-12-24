@@ -18,6 +18,7 @@ import { DEFAULT_TZ, zoneOffsetMs } from '../../pipeline/zonedTime.js';
 import { dataTag } from '../../llm/promptTag.js';
 import { record } from '../../diagnostics/trace.js';
 import { coerceBridgeSendResult } from '../../channels/bridge/contract.js';
+import { isHeicMime, looksLikeHeic, convertHeicToJpeg } from '../../llm/heic.js';
 import type { OpsTask } from '../types.js';
 
 /** Injectable impure edges — the repo's DI testing convention (no module mocks). */
@@ -318,14 +319,60 @@ export async function inlineLocalImage(
   readFile: (path: string) => Promise<Buffer>,
   maxBytes = 5_000_000,
 ): Promise<{ url: string } | { note: string }> {
-  if (/^(https?:|data:)/i.test(m.url)) return { url: m.url };
   const basename = m.filename || m.url.split('/').pop() || 'image';
   const skipped = { note: `attached image '${basename}' couldn't be read (skipped)` };
+
+  // A data: URL carrying HEIC (the provider can't read it) is converted like a local file; every
+  // other data: URL still passes through untouched.
+  if (/^data:/i.test(m.url)) {
+    const dataMime = /^data:([^;,]+)/i.exec(m.url)?.[1] ?? '';
+    if (isHeicMime(m.mimeType) || isHeicMime(dataMime)) {
+      const g = /^data:([^;,]+)?(;base64)?,([\s\S]*)$/i.exec(m.url);
+      if (!g || !g[2]) return skipped;
+      try {
+        const jpeg = await convertHeicToJpeg(Buffer.from(g[3], 'base64'));
+        if (!jpeg.length || jpeg.length > maxBytes) return skipped;
+        return { url: `data:image/jpeg;base64,${jpeg.toString('base64')}` };
+      } catch {
+        return skipped;
+      }
+    }
+    return { url: m.url };
+  }
+  if (/^https?:/i.test(m.url)) {
+    const maybeHeic = isHeicMime(m.mimeType) || /\.(heic|heif)(?:$|[?#])/i.test(m.url) || /\.(heic|heif)$/i.test(m.filename || '');
+    if (!maybeHeic) return { url: m.url };
+    try {
+      const resp = await fetch(m.url);
+      if (!resp.ok) return skipped;
+      const buf = Buffer.from(await resp.arrayBuffer());
+      if (!buf.length || buf.length > 25_000_000) return skipped;
+      const jpeg = await convertHeicToJpeg(buf);
+      if (!jpeg.length || jpeg.length > maxBytes) return skipped;
+      return { url: `data:image/jpeg;base64,${jpeg.toString('base64')}` };
+    } catch {
+      return skipped;
+    }
+  }
   try {
     const buf = await readFile(m.url);
+    if (!buf?.length) return skipped;
+    // HEIC/HEIF cannot be handed to the engine's chat-completions endpoint as an image_url — decode
+    // it to JPEG here so a forwarded iPhone photo reaches Hermes's model instead of being skipped.
+    const heic = isHeicMime(m.mimeType) || /\.(heic|heif)(?:$|[?#])/i.test(m.url) || /\.(heic|heif)$/i.test(m.filename || '') || looksLikeHeic(buf);
+    if (heic) {
+      if (buf.length > 25_000_000) return skipped;
+      try {
+        const jpeg = await convertHeicToJpeg(buf);
+        if (!jpeg.length || jpeg.length > maxBytes) return skipped;
+        return { url: `data:image/jpeg;base64,${jpeg.toString('base64')}` };
+      } catch {
+        return skipped;
+      }
+    }
     // The cap is about the REQUEST: base64 inflates by a third and hermes's API server rejects
     // oversized bodies, which would fail the delegation instead of just losing the image.
-    if (!buf?.length || buf.length > maxBytes) return skipped;
+    if (buf.length > maxBytes) return skipped;
     const mime = m.mimeType && m.mimeType.startsWith('image/') ? m.mimeType : sniffImageMime(buf);
     if (!mime) return skipped;
     return { url: `data:${mime};base64,${buf.toString('base64')}` };

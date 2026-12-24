@@ -55,6 +55,7 @@
     "cron-parser": "^4.9.0",
     "dotenv": "^17.2.3",
     "express": "^4.21.0",
+    "heic-convert": "^2.1.0",
     "jsonrepair": "^3.15.0",
     "openai": "^6.16.0"
   },
