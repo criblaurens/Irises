@@ -41,6 +41,9 @@ export interface SpeakOpts {
    *  split at newlines only, and none of the reply cleanup touches a line (markdown, dashes, spacing,
    *  sentence splits, scaffold labels). Everything about the send itself is unchanged. */
   verbatim?: true;
+  /** Pictures to deliver right after the bubbles (an engine look's result images). Empty text with
+   *  media is allowed: the attachment IS the message. */
+  media?: Array<{ url: string; alt?: string; as_document?: true; voice?: true }>;
 }
 
 export type SpeakResult = 'sent' | 'dropped';
@@ -48,6 +51,8 @@ export type SpeakResult = 'sent' | 'dropped';
 export interface MouthDeps {
   /** The raw bubble sender (index.ts sendBubbles): splits nothing, paces, sends, records. */
   sendBubbles: (chatId: string, bubbles: string[], opts: { record?: boolean; replyToFirst?: ReplyTo; paced?: boolean; verbatim?: boolean }) => Promise<void>;
+  /** Outbound media right after the bubbles, inside the same mouth lock (wired in index.ts). */
+  sendMedia?: (chatId: string, media: Array<{ url: string; alt?: string; as_document?: true; voice?: true }>) => Promise<void>;
   splitIntoBubbles: (text: string) => string[];
   /** When Irises last spoke in this chat (app clock), for the staleIfSpokenSince guard. */
   lastSpokenAt: (chatId: string) => number | undefined;
@@ -97,17 +102,21 @@ export function createMouth(deps: MouthDeps) {
       } else {
         text = content;
       }
-      if (!text || !text.trim()) return 'dropped';
+      const hasMedia = !!opts.media?.length;
+      if ((!text || !text.trim()) && !hasMedia) return 'dropped';
       // The voice call was the slow part — a cancel/settle can have landed during it (dropIf), and
       // for pre-voiced content this is the moment the staleness guard actually binds.
       if (stale()) return 'dropped';
-      const bubbles = opts.verbatim ? text.split('\n').filter(line => line.trim()) : deps.splitIntoBubbles(text);
-      await deps.sendBubbles(chatId, bubbles, {
-        record: opts.record,
-        replyToFirst: opts.replyTo,
-        paced: opts.paced !== false && opts.priority !== 'critical',
-        ...(opts.verbatim ? { verbatim: true } : {}),
-      });
+      if (text && text.trim()) {
+        const bubbles = opts.verbatim ? text.split('\n').filter(line => line.trim()) : deps.splitIntoBubbles(text);
+        await deps.sendBubbles(chatId, bubbles, {
+          record: opts.record,
+          replyToFirst: opts.replyTo,
+          paced: opts.paced !== false && opts.priority !== 'critical',
+          ...(opts.verbatim ? { verbatim: true } : {}),
+        });
+      }
+      if (hasMedia && deps.sendMedia) await deps.sendMedia(chatId, opts.media!);
       return 'sent';
     };
 

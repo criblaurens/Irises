@@ -26,6 +26,11 @@ export interface ChatInfo {
 
 export interface MediaAttachment {
   url: string;
+  alt?: string;
+  /** hermes `[[as_document]]`: send it as a file even when its type is normally inline. */
+  as_document?: true;
+  /** hermes `[[audio_as_voice]]`: audio arrives as a voice note. */
+  voice?: true;
 }
 
 // Mirrors the outbound send result so the send path can keep reading `sent?.message?.id` for

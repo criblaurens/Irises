@@ -102,13 +102,14 @@ export const webChannel: Channel = {
   // here — startTyping/stopTyping push `type:'typing'` SSE events the browser renders.
   caps: { threading: true, reactions: true, groupOps: false, contactCard: false, typing: true },
 
-  async sendMessage(chatId, text, replyTo) {
+  async sendMessage(chatId, text, replyTo, media) {
     const id = 'web-out-' + randomUUID();
     push(chatId, {
       type: 'bubble',
       id,
       text,
       replyTo: replyTo ? { message_id: replyTo.message_id } : undefined,
+      ...(media?.length ? { media } : {}),
     });
     // Return a SendMessageResponse-shaped result so recordSentBubble()/lookupSentBubble() work across channels.
     return {

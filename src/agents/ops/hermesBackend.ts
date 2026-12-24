@@ -1711,15 +1711,18 @@ export class HermesBackend implements EngineBackend {
   /** Bridge outbound: deliver through hermes's own channel adapters via the irises-bridge plugin's
    *  loopback listener (bridge/hermes/irises-bridge ships in this repo; it calls
    *  gateway.adapters[platform].send in-process — uniform across every hermes platform). */
-  async channelSend(platform: string, chatId: string, text: string, opts: { threadId?: string; replyToId?: string } = {}): Promise<{ messageId?: string }> {
+  async channelSend(platform: string, chatId: string, text: string, opts: { threadId?: string; replyToId?: string; media?: Array<{ url: string; alt?: string; as_document?: true; voice?: true }> } = {}): Promise<{ messageId?: string }> {
     const bridgeUrl = (process.env.HERMES_BRIDGE_URL || 'http://127.0.0.1:8655').replace(/\/$/, '');
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 20_000);
+    // A media leg carries the payload (a resolved image can be a few MB of base64) plus one adapter
+    // upload per item (the bridge waits up to 40s each), so the budget scales with the item count.
+    const mediaBudgetMs = 20_000 + 40_000 * (opts.media?.length ?? 0);
+    const timer = setTimeout(() => controller.abort(), opts.media?.length ? mediaBudgetMs : 20_000);
     try {
       const res = await this.deps.fetchFn(`${bridgeUrl}/send`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-bridge-token': process.env.ENGINE_PUSH_TOKEN || '' },
-        body: JSON.stringify({ platform, chat_id: chatId, text, thread_id: opts.threadId, reply_to_id: opts.replyToId }),
+        body: JSON.stringify({ platform, chat_id: chatId, text, thread_id: opts.threadId, reply_to_id: opts.replyToId, ...(opts.media?.length ? { media: opts.media } : {}) }),
         signal: controller.signal,
       });
       if (!res.ok) throw new EngineRunError(`bridge send failed: ${res.status} ${(await res.text().catch(() => '')).slice(0, 200)}`, 'tool_errors', res.status);

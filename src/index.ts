@@ -673,6 +673,36 @@ const speak = createMouth({
   voiceTimeoutMs: Number(process.env.FOLLOWUP_VOICE_TIMEOUT_MS || 120_000),
   // The user sees "Irises is typing…" while a follow-up composes under the lock, not dead air.
   keepTypingAlive: withTypingKeptAlive,
+  // Outbound pictures from an engine look's result (ops/resultMedia.ts) land right after the
+  // composed bubbles, through the same channel seam every other send uses. A media failure is
+  // logged and swallowed: the words already landed, and a snag bubble after them would be a lie.
+  sendMedia: async (chatId, media) => {
+    try {
+      const sent = await sendMessage(chatId, '', undefined, media);
+      const label = `[sent ${media.length} file${media.length === 1 ? '' : 's'}]`;
+      if (sent?.message?.id) {
+        void recordSentBubble(chatId, sent.message.id, label);
+        noteSentBubble(chatId, sent.message.id, label);
+      }
+      await addMessage(chatId, 'assistant', `${label} from the look`);
+    } catch (err) {
+      console.error('[mouth] media send failed', err);
+      reportError({
+        source: 'pipeline', category: 'media_send_failed', severity: 'warn', err,
+        message: 'media send failed', chatId, detail: { count: media.length },
+      });
+      // The bubbles that already landed may have promised the file. Correct the record instead of
+      // leaving that promise silently false (e.g. a deferred push whose /tmp file is gone).
+      try {
+        const sent = await sendMessage(chatId, "hm, that file didn't make it through — it may be gone now", undefined);
+        if (sent?.message?.id) {
+          void recordSentBubble(chatId, sent.message.id, "[media attach failed]", undefined);
+          noteSentBubble(chatId, sent.message.id, "[media attach failed]");
+        }
+        await addMessage(chatId, 'assistant', "[media attach failed — told them it didn't go through]");
+      } catch { /* the error report above is the record */ }
+    }
+  },
 });
 async function sendFollowUp(chatId: string, content: SpeakContent, opts: SpeakOpts = {}): Promise<SpeakResult> {
   // replyTo quotes only the FIRST bubble (the Composer's late reply anchors to the original

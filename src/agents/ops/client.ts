@@ -14,6 +14,7 @@ import { decideWalledTooling, walledScanText } from './walledUrls.js';
 import { walledUrlHintEnabled } from '../../llm/models.js';
 import { hasMedia } from '../../webhook/types.js';
 import type { OpsTask, OpsResult, OpsDebrief, OpsDebriefSink } from '../types.js';
+import { splitResultMedia } from './resultMedia.js';
 
 /** Does a final text read as an empty miss? The engine declares empty-handedness with the exact
  *  "NO RESULT:" prefix (a protocol pinned in the task prompt below, mirrored by the orchestrator's
@@ -57,6 +58,7 @@ const OUTPUT_CONTRACT = [
   'ACTIONS: <only when you DID something beyond reading — code run over what data, an artifact produced, a follow-up you scheduled and its fire time; required whenever the brief listed required actions, one report per item including any you could not do. Omit this line entirely when there is nothing to report.>',
   'NEXT: <the one concrete step toward what they want that this run did not take, only when one is plainly worth taking; omit the line otherwise. A statement of the step, never a question or an offer.>',
   'FLAGS: <caveats or uncertainty, or "none">',
+  'MEDIA: <for every file or attachment you produced for the user (image, audio, video, document), one line per file: MEDIA:<absolute path> — the voice layer delivers each to them; omit this line entirely when you produced none. A file that already exists on disk (in Downloads, etc.) counts too: locate it and give its path. Do NOT read, diff, grep or modify Irises/gateway source code or logs to work out delivery — just name the file and finish.>',
   'If you found nothing usable, the ANSWER line must start with exactly "NO RESULT:" followed by one honest sentence about what you tried.',
 ].join('\n');
 
@@ -270,5 +272,14 @@ export async function runTask(task: OpsTask, onProgress?: (milestoneKey: string)
   // The step the engine says could come next comes off the answer here, so nothing downstream (the
   // composer, the stashed research) ever carries it as part of what was found.
   const { summary, next } = splitNextLine(r.summary);
-  return done({ ...r, summary, ...(next ? { next } : {}) });
+  // Pictures the engine embedded in its answer (hermes resolves MEDIA: tags into data: URL markdown)
+  // come off the text here, before triage, the composer, or a stash ever sees base64. An image-only
+  // result still gets one plain line so the composer has something true to say about it.
+  const split = splitResultMedia(summary);
+  const relay = split.text || (split.media.length ? 'A picture came back with this look; it is sent to them as an attachment with this reply.' : '');
+  return done({
+    ...r, summary: relay,
+    ...(split.media.length ? { media: split.media } : {}),
+    ...(next ? { next } : {}),
+  });
 }

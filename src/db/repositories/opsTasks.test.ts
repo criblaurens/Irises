@@ -183,3 +183,16 @@ test('a read whose statement throws answers false instead of taking the caller d
 
   closeDb(); // fresh connection for the next test — the DDL runs again on open
 });
+
+test('an approved action: the start insert adopts the promoted row instead of colliding on its id', () => {
+  assert.equal(insertPendingApproval({ id: 't-yes', chatId: 'chat-a', kind: 'general', request: 'send the cv', meta: { task: { x: 1 } } }, 1_000), true);
+  assert.equal(promoteToRunning('t-yes', 2_000), true);
+  assert.equal(insertRunning({ id: 't-yes', chatId: 'chat-a', kind: 'general', request: 'send the cv', budgetMs: 60_000, meta: { origin: 'convo' } }), true);
+  const row = getOpsTask('t-yes')!;
+  assert.equal(row.status, 'running');
+  assert.equal(row.budgetMs, 60_000);
+  assert.deepEqual(row.meta, { task: { x: 1 }, origin: 'convo' });
+  settleOpsTask('t-yes', 'delivered');
+  assert.equal(insertRunning({ id: 't-yes', chatId: 'chat-a', kind: 'general', request: 'send the cv' }), false, 'a settled row is never reopened');
+  assert.equal(getOpsTask('t-yes')!.status, 'delivered');
+});

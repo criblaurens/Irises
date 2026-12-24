@@ -157,6 +157,8 @@ async function defaultCreateClient(): Promise<GatewayClientLike> {
   return client;
 }
 
+let warnedMediaUnsupported = false;
+
 export class OpenClawBackend implements EngineBackend {
   readonly name = 'openclaw' as const;
   private client: GatewayClientLike | null = null;
@@ -363,7 +365,14 @@ export class OpenClawBackend implements EngineBackend {
   /** Bridge outbound: the gateway `send` RPC delivers through ANY configured OpenClaw channel
    *  (verified: src/gateway/server-methods/send.ts; scope operator.write; idempotencyKey required).
    *  No plugin needed on the outbound side — the same WS client the deep-work seam uses. */
-  async channelSend(platform: string, chatId: string, text: string, opts: { threadId?: string; replyToId?: string } = {}): Promise<{ messageId?: string }> {
+  async channelSend(platform: string, chatId: string, text: string, opts: { threadId?: string; replyToId?: string; media?: Array<{ url: string; alt?: string; as_document?: true; voice?: true }> } = {}): Promise<{ messageId?: string }> {
+    // OpenClaw's send RPC carries text only today; media opts is accepted for the shared interface
+    // seam and ignored here (no engine-side media upload wired for this backend). Say so once
+    // instead of dropping a file silently.
+    if (opts.media?.length && !warnedMediaUnsupported) {
+      warnedMediaUnsupported = true;
+      console.warn('[openclaw] channelSend: outbound media is not supported on the OpenClaw send RPC — file attachments are dropped');
+    }
     const client = await this.ensureClient();
     try {
       await client.request('send', {

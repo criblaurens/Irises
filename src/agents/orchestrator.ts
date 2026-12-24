@@ -781,6 +781,11 @@ export async function runOpsAndFollowUp(task: OpsTask, sendFollowUp: SendFollowU
       // The mouth re-checks this as the LAST thing before the send, so a cancelled lookup never
       // delivers after Convo confirmed the drop.
       dropIf: () => isOpsCancelled(task.chatId, task.id),
+      // Media the engine returned rides along right after the composed bubbles (never relayed as
+      // text — ops/resultMedia.ts lifted it off the summary). It must not depend on how the prose
+      // was triaged: a miss/needs_info/retried result still produced the file, and dropping it here
+      // loses it silently after its path was already stripped from the summary.
+      ...(result.media?.length ? { media: result.media } : {}),
     });
     const followupMs = Date.now() - followupStart;
     record({

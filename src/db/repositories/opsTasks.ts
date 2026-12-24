@@ -112,15 +112,28 @@ const INSERT_SQL =
      (id, chat_id, kind, request, status, started_at, leg_started_at, budget_ms, retry_of, meta_json, updated_at)
    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
+// An approved action reaches the start seam with its row already promoted (pending_approval →
+// running by promoteToRunning), so a plain INSERT there collided on the id and logged a false
+// "DURABLE WRITE LOST" while dropping the run's budget and meta. The start insert therefore adopts
+// an open row of the same id: meta merges (the parked `task` stays), budget fills in. A settled row
+// is never reopened — changes stays 0 and the caller hears the write did not land.
+const UPSERT_RUNNING_SQL =
+  INSERT_SQL +
+  ` ON CONFLICT(id) DO UPDATE SET status = 'running',
+       budget_ms = COALESCE(excluded.budget_ms, ops_tasks.budget_ms),
+       meta_json = json_patch(COALESCE(ops_tasks.meta_json, '{}'), excluded.meta_json),
+       updated_at = excluded.updated_at
+     WHERE ops_tasks.status IN ('pending_approval', 'running')`;
+
 function insert(e: OpsTaskInsert, status: 'running' | 'pending_approval', clockMs: number): boolean {
   const meta = JSON.stringify(e.meta ?? {});
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      stmt(INSERT_SQL).run(
+      const info = stmt(status === 'running' ? UPSERT_RUNNING_SQL : INSERT_SQL).run(
         e.id, e.chatId, e.kind, e.request, status,
         clockMs, clockMs, e.budgetMs ?? null, e.retryOf ?? null, meta, clockMs,
       );
-      return true;
+      return Number(info?.changes ?? 1) > 0;
     } catch (error) {
       if (attempt === 0) logDbError('ops_tasks insert failed, retrying once', error);
       else console.error(`[opsTasks] DURABLE WRITE LOST for ${e.chatId}/${e.kind} — a restart mid-run will go unowned`, error);

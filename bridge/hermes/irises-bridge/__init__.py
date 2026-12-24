@@ -33,15 +33,19 @@ handler are thin shells that call them.
 from __future__ import annotations
 
 import asyncio
+import base64
 import fnmatch
 import hashlib
+import inspect
 import json
 import logging
+import mimetypes
 import os
 import queue
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -52,8 +56,63 @@ log = logging.getLogger("plugins.irises_bridge")
 
 # Irises aborts its bridge POST at 20s (hermesBackend.ts channelSend). The handler's whole budget
 # has to fit inside that or Irises reports a failure for a send that actually landed:
-# the ≤3s gateway re-resolve poll + this wait = 17s < 20s.
+# the ≤3s gateway re-resolve poll + this wait = 17s < 20s. A media leg gets a wider Irises budget
+# (20s + 40s per item, hermesBackend.channelSend) because the adapter uploads the real file, so
+# each media item may wait this long here.
 _SEND_WAIT_S = 14
+_MEDIA_SEND_WAIT_S = 40
+# Extension families for classifying outbound media into the adapter's own native sender.
+_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tiff", ".tif", ".svg"})
+_VIDEO_EXTS = frozenset({".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp"})
+_AUDIO_EXTS = frozenset({".mp3", ".m2a", ".wav", ".ogg", ".opus", ".m4a", ".flac"})
+
+
+def _media_kind(url: str, mime: str = "") -> str:
+    """Classify one outbound media item so the adapter's native sender handles it."""
+    m = (mime or "").lower()
+    if m.startswith("image/"):
+        return "image"
+    if m.startswith("video/"):
+        return "video"
+    if m.startswith("audio/"):
+        return "audio"
+    ext = os.path.splitext(urllib.parse.urlparse(url or "").path)[1].lower()
+    if ext in _IMAGE_EXTS:
+        return "image"
+    if ext in _VIDEO_EXTS:
+        return "video"
+    if ext in _AUDIO_EXTS:
+        return "audio"
+    return "document"
+
+
+def _validate_media_path(path: str):
+    """Safe local file path for native delivery, via hermes's own policy when importable (denylist
+    of /etc, /proc, ~/.ssh, Hermes secrets; symlinks resolved; must be an existing regular file).
+    Falls back to an equivalent minimal check when gateway modules aren't loaded. Returns the safe
+    resolved path or None."""
+    try:
+        from gateway.platforms.base import validate_media_delivery_path
+    except Exception:  # noqa: BLE001 — pure-stdlib tests / older hermes
+        validate_media_delivery_path = None
+    if validate_media_delivery_path is not None:
+        try:
+            return validate_media_delivery_path(path)
+        except Exception:  # noqa: BLE001
+            return None
+    try:
+        p = os.path.realpath(os.path.expanduser(path))
+        if not os.path.isfile(p):
+            return None
+        for denied in ("/etc", "/private/etc", "/proc", "/private/proc", "/sys", "/private/sys",
+                       "/System", "/Library", os.path.expanduser("~/.ssh"), os.path.expanduser("~/.hermes")):
+            if p == denied or p.startswith(denied.rstrip("/") + "/"):
+                return None
+        return p
+    except OSError:
+        return None
+
+
 _GW_POLL_S = 3.0
 _GW_POLL_STEP_S = 0.5
 # The inbound payload version this plugin speaks. Irises's door (src/channels/bridge/contract.ts)
@@ -488,8 +547,12 @@ class _SendHandler(BaseHTTPRequestHandler):
             self._reply(400, {"error": "invalid json"})
             return
         platform, chat_id, text = body.get("platform"), body.get("chat_id"), body.get("text")
-        if not platform or not chat_id or not text:
-            self._reply(400, {"error": "platform, chat_id, text required"})
+        media = body.get("media") or []
+        if not platform or not chat_id or (not text and not media):
+            self._reply(400, {"error": "platform, chat_id, and text or media required"})
+            return
+        if not isinstance(media, list) or not all(isinstance(m, dict) and isinstance(m.get("url"), str) for m in media):
+            self._reply(400, {"error": "media must be a list of {url, alt?}"})
             return
         if not _await_gateway():
             self._reply(503, {"error": "gateway not ready", "retryable": True})
@@ -511,9 +574,22 @@ class _SendHandler(BaseHTTPRequestHandler):
                 return
             metadata = {"thread_id": body["thread_id"]} if body.get("thread_id") else None
             reply_to = str(body["reply_to_id"]) if body.get("reply_to_id") else None
-            fut = asyncio.run_coroutine_threadsafe(
-                adapter.send(str(chat_id), str(text), reply_to=reply_to, metadata=metadata), loop)
-            status, payload = _classify_send_result(fut.result(timeout=_SEND_WAIT_S))
+            status, payload = 200, {"ok": True, "message_id": None}
+            if text:
+                fut = asyncio.run_coroutine_threadsafe(
+                    adapter.send(str(chat_id), str(text), reply_to=reply_to, metadata=metadata), loop)
+                status, payload = _classify_send_result(fut.result(timeout=_SEND_WAIT_S))
+            failed = None
+            if status == 200:
+                for item in media:
+                    mstatus, mpayload = self._send_media_item(adapter, loop, str(chat_id), item, reply_to, metadata)
+                    if mstatus != 200:
+                        failed = failed or (mstatus, mpayload)
+                        continue  # attempt the rest: one bad item must not drop the others
+                    if payload.get("message_id") is None and mpayload.get("message_id") is not None:
+                        payload = {**payload, "message_id": mpayload["message_id"]}
+            if failed is not None:
+                status, payload = failed
             if status != 200:
                 log.warning("irises-bridge: send to %s:%s reported failure: %s",
                             platform, chat_id, payload.get("error"))
@@ -521,6 +597,90 @@ class _SendHandler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001
             log.warning("irises-bridge: send to %s:%s failed: %s", platform, chat_id, exc)
             self._reply(502, {"error": str(exc)[:300]})
+
+    @staticmethod
+    def _send_media_item(adapter, loop, chat_id: str, item: dict, reply_to, metadata):
+        """Send one outbound media item through the adapter's OWN native sender.
+
+        ``url`` forms: a ``data:image/...;base64,...`` URL (hermes's API resolves its MEDIA: image
+        tags into inline data URLs before the result leaves the engine) is decoded into a temp file;
+        ``http(s)://`` images go to ``send_image``; ``file://`` or a bare local path is validated by
+        hermes's delivery policy and goes to the adapter primitive matching the extension family —
+        ``send_image_file`` (image), ``send_video`` (video), ``send_voice`` (audio) or
+        ``send_document`` (everything else). ``as_document`` forces the document sender;
+        ``voice`` asks audio to go as a voice note. An adapter with no matching sender answers a
+        harmless 200 supported:false — the text half already landed, and a missing native sender
+        must not turn a delivered message into a failed one."""
+        url = item.get("url") or ""
+        alt = item.get("alt") or None
+        as_document = item.get("as_document") is True
+        want_voice = item.get("voice") is True
+        tmp_path = None
+        keep_temp = False
+        try:
+            if url.startswith("data:"):
+                head, sep, b64 = url.partition(";base64,")
+                if not sep:
+                    return 400, {"error": "media data URL must be base64"}
+                mime = head[5:].split(";")[0].strip() or "image/png"
+                ext = mimetypes.guess_extension(mime) or ".png"
+                try:
+                    data = base64.b64decode(b64)
+                except Exception:  # noqa: BLE001
+                    return 400, {"error": "media data URL base64 invalid"}
+                fd, tmp_path = tempfile.mkstemp(prefix="irises-out-", suffix=ext)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+                target, kind, local_ok = tmp_path, _media_kind("", mime), True
+            elif url.startswith(("http://", "https://")):
+                if _media_kind(url) != "image" or as_document:
+                    log.info("irises-bridge: media url skipped (remote %s URLs aren't deliverable here)",
+                             "document" if as_document else _media_kind(url))
+                    return 200, {"ok": True, "message_id": None, "supported": False}
+                target, kind, local_ok = url, "image", False
+            else:
+                raw_path = os.path.expanduser(url[7:] if url.startswith("file://") else url)
+                validated = _validate_media_path(raw_path)
+                if not validated:
+                    log.warning("irises-bridge: media path rejected or missing (%.120s)", raw_path)
+                    return 400, {"error": "media path is not deliverable (missing or denied)"}
+                target = str(validated)
+                kind, local_ok = _media_kind(target), True
+            if as_document:
+                kind = "document"
+            if local_ok:
+                method = {"image": "send_image_file", "video": "send_video", "audio": "send_voice",
+                          "document": "send_document"}[kind]
+            else:
+                method = "send_image"
+            send = getattr(adapter, method, None)
+            if not callable(send) and kind != "document":
+                send = getattr(adapter, "send_document", None)  # graceful fallback: send it as a file
+            if not callable(send):
+                return 200, {"ok": True, "message_id": None, "supported": False}
+            kwargs = {"caption": alt, "reply_to": reply_to, "metadata": metadata}
+            if kind == "audio" and want_voice:
+                try:
+                    params = inspect.signature(send).parameters
+                    if "is_voice" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                        kwargs["is_voice"] = True
+                except (TypeError, ValueError):
+                    pass
+            fut = asyncio.run_coroutine_threadsafe(send(chat_id, target, **kwargs), loop)
+            try:
+                outcome = fut.result(timeout=_MEDIA_SEND_WAIT_S)
+            except TimeoutError:
+                keep_temp = True  # adapter may still be reading it; never yank the file mid-upload
+                return 502, {"error": "adapter media send timed out"}
+            return _classify_send_result(outcome)
+        except Exception as exc:  # noqa: BLE001
+            return 502, {"error": str(exc)[:300]}
+        finally:
+            if tmp_path and not keep_temp:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     def _handle_typing(self) -> None:
         """POST /typing {platform, chat_id, state}. Forwards a typing/chat-action through the adapter's

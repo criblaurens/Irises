@@ -15,11 +15,38 @@ import { Router, type Request } from 'express';
 import { resolveChannel } from '../channels/registry.js';
 import { isLoopback } from '../channels/loopback.js';
 import { record } from '../diagnostics/trace.js';
-import type { ProactiveMessage, ProactiveOutcome, ProactiveEmailMeta } from '../pipeline/proactiveDelivery.js';
+import { PUSH_MEDIA_FALLBACK_TEXT, type ProactiveMessage, type ProactiveOutcome, type ProactiveEmailMeta } from '../pipeline/proactiveDelivery.js';
+import { splitResultMedia } from '../agents/ops/resultMedia.js';
 
 const MAX_TEXT_CHARS = 4000;
 const MAX_KEY_CHARS = 200;
 const MAX_META_CHARS = 200;
+const MAX_PUSH_MEDIA = 10;
+const MAX_PUSH_MEDIA_URL_CHARS = 32_000; // pushes carry local paths / small URLs, never data URLs
+
+type PushMedia = NonNullable<ProactiveMessage['media']>[number];
+
+/** Media on an engine push: explicitly declared items plus the MEDIA tags / paths in its text,
+ *  merged and capped (the push body is a small JSON door, not a file upload). */
+function readMedia(raw: unknown, extracted: PushMedia[]): PushMedia[] | undefined {
+  const out: PushMedia[] = [];
+  const seen = new Set<string>();
+  const push = (item: unknown): void => {
+    if (!item || typeof item !== 'object' || out.length >= MAX_PUSH_MEDIA) return;
+    const src = item as Record<string, unknown>;
+    const url = typeof src.url === 'string' ? src.url.trim() : '';
+    if (!url || url.length > MAX_PUSH_MEDIA_URL_CHARS || seen.has(url)) return;
+    seen.add(url);
+    const m: PushMedia = { url };
+    if (typeof src.alt === 'string' && src.alt.trim()) m.alt = src.alt.trim().slice(0, 200);
+    if (src.as_document === true) m.as_document = true;
+    if (src.voice === true) m.voice = true;
+    out.push(m);
+  };
+  for (const item of extracted) push(item);
+  if (Array.isArray(raw)) for (const item of raw) push(item);
+  return out.length ? out : undefined;
+}
 
 export type PushKind = 'reminder' | 'email' | 'memo';
 
@@ -71,12 +98,21 @@ export function createEnginePushRouter(deps: { deliver: (msg: ProactiveMessage) 
       res.status(400).json({ error: (err as Error).message });
       return;
     }
-    const text = rawText.slice(0, MAX_TEXT_CHARS);
+    // A push can carry media the same ways an ops result does (a MEDIA: tag or a produced file's
+    // path in its text, or an explicit `media` array). Extract first so the text cap can't chop a
+    // tag in half; an all-media push still needs one true line for the voicer to open on.
+    const split = splitResultMedia(rawText);
+    const media = readMedia(req.body?.media, split.media);
+    const text = (split.text || (media ? PUSH_MEDIA_FALLBACK_TEXT : '')).slice(0, MAX_TEXT_CHARS);
+    if (!text) {
+      res.status(400).json({ error: 'chatId and text are required' });
+      return;
+    }
     // The engine's own idempotency key when it sends one (a job id, a message id) — otherwise the
     // pipeline hashes chatId|kind|text, which already collapses a retried identical push.
     const dedupeKey = str(req.body?.dedupeKey, MAX_KEY_CHARS);
     const emailMeta = readMeta(req.body?.meta);
-    record({ type: 'event', chatId, label: 'engine:push', detail: { kind, chars: text.length, ...(dedupeKey ? { dedupeKey } : {}) } });
+    record({ type: 'event', chatId, label: 'engine:push', detail: { kind, chars: text.length, media: media?.length ?? 0, ...(dedupeKey ? { dedupeKey } : {}) } });
     // 202 immediately — voicing + the per-chat mouth queue happen after the engine's HTTP call is
     // done (its cron job shouldn't hang on our LLM latency). The delivery path relays `text` exactly
     // and degrades through Fallfirm to its hardcoded floor if the voicer model is unavailable, so the
@@ -84,7 +120,7 @@ export function createEnginePushRouter(deps: { deliver: (msg: ProactiveMessage) 
     // dedupe window absorbs.
     res.status(202).json({ ok: true, chatId });
     try {
-      const outcome = await deps.deliver({ chatId, kind, text, ...(dedupeKey ? { dedupeKey } : {}), ...(emailMeta ? { emailMeta } : {}) });
+      const outcome = await deps.deliver({ chatId, kind, text, ...(dedupeKey ? { dedupeKey } : {}), ...(emailMeta ? { emailMeta } : {}), ...(media ? { media } : {}) });
       if (outcome === 'deferred') {
         record({ type: 'event', chatId, label: 'engine:push-deferred', detail: { kind } });
       } else if (outcome === 'duplicate') {

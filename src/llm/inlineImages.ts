@@ -1,3 +1,4 @@
+import { fetchMediaRef } from './localMedia.js';
 import type { LlmRequest } from './types.js';
 
 // OpenRouter providers — notably Google/Gemini — can't reliably fetch remote image URLs, and
@@ -8,7 +9,7 @@ import type { LlmRequest } from './types.js';
 /** Fetch a remote image and return a `data:<mime>;base64,...` URL, or null on any failure. */
 export async function fetchImageAsDataUrl(url: string, fallbackMime = 'image/jpeg'): Promise<string | null> {
   try {
-    const resp = await fetch(url);
+    const resp = await fetchMediaRef(url);
     if (!resp.ok) {
       console.warn(`[llm] image fetch failed (${resp.status}) for ${url.slice(0, 80)}`);
       return null;

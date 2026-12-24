@@ -14,6 +14,9 @@
 // for quiet hours.
 
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { voiceProactive, type ProactiveKind, type ProactivePayload } from '../agents/proactive.js';
 import { distinctUserHandles } from '../db/repositories/conversations.js';
 import { getMemory, getPreference } from '../db/repositories/memory.js';
@@ -51,6 +54,9 @@ export interface ProactiveMessage {
    *  it. A recorded speaker always wins — the hint is a caller's guess, the chat's own history
    *  isn't. Persisted in the row's meta, so a deferred hint is still there in the morning. */
   handleHint?: string;
+  /** Files/media the engine attached to this push (paths/tags lifted off its text, or explicit
+   *  items). Carried through the durable row so a deferred push still delivers them in the morning. */
+  media?: Array<{ url: string; alt?: string; as_document?: true; voice?: true }>;
 }
 
 export interface ProactiveDeliveryDeps {
@@ -74,6 +80,35 @@ const SWEEP_BOOT_DELAY_MS = 15_000;
 const SWEEP_BATCH = 20;
 const META_FIELD_MAX_CHARS = 200;
 
+/** The truthful line for a media-only push whose file was still around at push time (enginePush). */
+export const PUSH_MEDIA_FALLBACK_TEXT = 'A file came in with this update; it is attached.';
+/** What the voicer is told instead when that file is gone by delivery time (quiet-hours deferral). */
+export const PUSH_MEDIA_MISSING_TEXT = 'A file came in with this update, but it is no longer available.';
+
+/** True when the bridge runs on this same host (the normal install), so a local path can be checked
+ *  here before voicing. A remote bridge can only be judged by the bridge itself. */
+function bridgeIsLocal(): boolean {
+  const raw = process.env.HERMES_BRIDGE_URL || 'http://127.0.0.1:8655';
+  try {
+    const host = new URL(raw).hostname.toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
+/** Local file still present? Non-local refs (http/data) return true — the bridge decides those. */
+function mediaStillPresent(url: string): boolean {
+  if (/^(?:https?|data):/i.test(url)) return true;
+  let p = url;
+  if (p.startsWith('file://')) {
+    try { p = fileURLToPath(p); } catch { return false; }
+  }
+  if (p.startsWith('~/')) p = `${homedir()}/${p.slice(2)}`;
+  if (!p.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(p)) return true;
+  try { return existsSync(p); } catch { return false; }
+}
+
 /** How long one dedupe key stays taken. Long enough to absorb an engine's retry ladder, short
  *  enough that a genuinely repeating reminder (hourly, say) still lands each time. */
 function dedupeWindowMs(): number {
@@ -81,7 +116,25 @@ function dedupeWindowMs(): number {
 }
 
 function defaultKey(msg: ProactiveMessage): string {
-  return createHash('sha256').update(`${msg.chatId}|${msg.kind}|${msg.text}`).digest('hex');
+  const media = msg.media?.map(m => m.url).join('|') ?? '';
+  return createHash('sha256').update(`${msg.chatId}|${msg.kind}|${msg.text}|${media}`).digest('hex');
+}
+
+/** Media read back from a persisted row's meta — shape-checked like everything else from JSON. */
+function readStoredMedia(raw: unknown): ProactiveMessage['media'] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: NonNullable<ProactiveMessage['media']> = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const src = item as Record<string, unknown>;
+    if (typeof src.url !== 'string' || !src.url.trim()) continue;
+    const m: NonNullable<ProactiveMessage['media']>[number] = { url: src.url };
+    if (typeof src.alt === 'string' && src.alt.trim()) m.alt = src.alt;
+    if (src.as_document === true) m.as_document = true;
+    if (src.voice === true) m.voice = true;
+    out.push(m);
+  }
+  return out.length ? out : undefined;
 }
 
 function sanitizeEmailMeta(meta: ProactiveEmailMeta | undefined): Record<string, string> {
@@ -130,13 +183,27 @@ export function createProactiveDelivery(deps: ProactiveDeliveryDeps): ProactiveD
   // drop, which is final, not retryable) or failed.
   async function send(msg: ProactiveMessage, handle: string, rowId: string): Promise<'sent' | 'dropped' | 'failed'> {
     try {
+      // A deferred row can carry a local path (e.g. /tmp) that was deleted while it waited for
+      // quiet hours to end. When the bridge is local the path is judgeable here: prune what's gone,
+      // and if the whole message was that attachment, stop the voicer claiming it is attached.
+      let media = msg.media;
+      let voiceText = msg.text;
+      if (media?.length && bridgeIsLocal()) {
+        const kept = media.filter(m => mediaStillPresent(m.url));
+        if (kept.length !== media.length) {
+          record({ type: 'event', chatId: msg.chatId, handle, label: 'proactive:media-missing',
+            detail: { kind: msg.kind, rowId, dropped: media.length - kept.length } });
+          media = kept;
+          if (!media.length && voiceText === PUSH_MEDIA_FALLBACK_TEXT) voiceText = PUSH_MEDIA_MISSING_TEXT;
+        }
+      }
       // The voicer rides the mouth as a THUNK, so it reads the thread as it will look when the
       // message lands (state/mouth.ts) — that is what lets an out-of-nowhere text still read as
       // the same person in the same chat.
       const result = await deps.sendFollowUp(
         msg.chatId,
-        () => voice({ kind: msg.kind, text: msg.text, framing: msg.framing }, msg.chatId, handle),
-        {},
+        () => voice({ kind: msg.kind, text: voiceText, framing: msg.framing }, msg.chatId, handle),
+        { ...(media?.length ? { media } : {}) },
       );
       // A drop is final like a delivery, but flagged: nobody saw it, so the back-off never counts it.
       if (result === 'sent') await markDelivered(rowId);
@@ -177,6 +244,7 @@ export function createProactiveDelivery(deps: ProactiveDeliveryDeps): ProactiveD
       ...(msg.framing ? { framing: msg.framing } : {}),
       ...(msg.emailMeta ? { emailMeta: sanitizeEmailMeta(msg.emailMeta) } : {}),
       ...(msg.handleHint ? { handleHint: msg.handleHint } : {}),
+      ...(msg.media?.length ? { media: msg.media } : {}),
     };
 
     // Quiet hours, opt-in per user and never for a reminder (they chose that time themselves).
@@ -209,10 +277,11 @@ export function createProactiveDelivery(deps: ProactiveDeliveryDeps): ProactiveD
         const emailMeta = row.meta.emailMeta as ProactiveEmailMeta | undefined;
         const framing = typeof row.meta.framing === 'string' ? row.meta.framing : undefined;
         const handleHint = typeof row.meta.handleHint === 'string' ? row.meta.handleHint : undefined;
+        const media = readStoredMedia(row.meta.media);
         const handle = await handleFor(row.chatId, handleHint);
         // No re-defer: this row already served its wait, and quiet hours ended.
         const outcome = await send(
-          { chatId: row.chatId, kind: row.kind as ProactiveKind, text: row.text, framing, emailMeta },
+          { chatId: row.chatId, kind: row.kind as ProactiveKind, text: row.text, framing, emailMeta, media },
           handle, row.id,
         );
         if (outcome === 'sent') sent++;

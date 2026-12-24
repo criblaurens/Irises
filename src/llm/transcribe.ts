@@ -1,3 +1,4 @@
+import { fetchMediaRef } from './localMedia.js';
 import OpenAI from 'openai';
 import { reportError } from '../diagnostics/errorLog.js';
 import { laneKey, laneBaseUrl } from './laneKeys.js';
@@ -71,7 +72,7 @@ export async function transcribeAudio(url: string, mimeType = 'audio/mp4'): Prom
     return null;
   }
   try {
-    const resp = await fetch(url);
+    const resp = await fetchMediaRef(url);
     if (!resp.ok) {
       console.error(`[transcribe] failed to fetch audio: ${resp.status}`);
       reportError({

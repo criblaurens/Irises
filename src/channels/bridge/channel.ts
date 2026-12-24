@@ -43,17 +43,19 @@ export const bridgeChannel: Channel = {
   kind: 'bridge',
   caps: { threading: true, reactions: false, groupOps: false, contactCard: false, typing: BRIDGE_TYPING },
 
-  async sendMessage(chatId, text, replyTo) {
+  async sendMessage(chatId, text, replyTo, media) {
     const parsed = parseBridgeChatId(chatId);
     if (!parsed) throw new Error(`[bridge] malformed bridge chatId "${chatId}"`);
     const engine = getEngineBackend();
     if (!engine) throw new Error('[bridge] no engine configured (OPS_BACKEND unset) — cannot deliver');
     // The engine's platforms do their own message splitting/formatting; send as one unit. threadId
     // rides from the last inbound: on a threaded platform (a Telegram forum topic) a reply sent
-    // without it lands in the group's General instead of the topic the user is reading.
+    // without it lands in the group's General instead of the topic the user is reading. Media rides
+    // the same POST (text may be empty when the attachment is the whole message).
     const sent = await engine.channelSend(parsed.platform, parsed.target, text, {
       ...(chatMeta.get(chatId)?.threadId ? { threadId: chatMeta.get(chatId)!.threadId } : {}),
       ...(replyTo ? { replyToId: String(replyTo.message_id) } : {}),
+      ...(media?.length ? { media } : {}),
     });
     return {
       chat_id: chatId,

@@ -299,7 +299,7 @@ export interface EngineBackend {
    *  Returns the PLATFORM's own message id when the engine reports one — the bridge channel
    *  stores it so a later tapped reply on that bubble resolves back to what Irises said
    *  (recordSentBubble → resolveTappedReply). `{}` when the engine can't tell us. */
-  channelSend(platform: string, chatId: string, text: string, opts?: { threadId?: string; replyToId?: string }): Promise<{ messageId?: string }>;
+  channelSend(platform: string, chatId: string, text: string, opts?: { threadId?: string; replyToId?: string; media?: Array<{ url: string; alt?: string; as_document?: true; voice?: true }> }): Promise<{ messageId?: string }>;
   /** Bridge typing: best-effort typing / chat-action THROUGH the engine's own channel adapter, using a
    *  primitive the adapter ALREADY exposes (feature-detected in the bridge plugin — no engine-core
    *  change). Fire-and-forget semantics: MUST never throw on the caller's path (typing must never break

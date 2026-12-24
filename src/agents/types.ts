@@ -181,6 +181,10 @@ export interface OpsResult {
    *  run did not take, lifted off `summary`. Whether to offer it is hers (ops/followUp.ts). ABSENT
    *  when the engine named none. */
   next?: string;
+  /** Pictures the engine returned with the answer (markdown images lifted off `summary` by
+   *  ops/resultMedia.ts — hermes sends generated/screenshot images as data: URLs in its final
+   *  text). Delivered as real attachments alongside the composed reply, never spoken. */
+  media?: Array<{ url: string; alt?: string; as_document?: true; voice?: true }>;
 }
 
 /**

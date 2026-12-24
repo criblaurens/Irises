@@ -1,3 +1,4 @@
+import { fetchMediaRef } from './localMedia.js';
 import { formatFromMime } from './transcribe.js';
 import type { LlmRequest, LlmContentBlock } from './types.js';
 
@@ -28,7 +29,7 @@ export type MediaFetchOutcome = { ok: true; media: FetchedMedia } | MediaFetchFa
 export async function fetchMediaDetailed(url: string, fallbackMime: string): Promise<MediaFetchOutcome> {
   let resp: Response;
   try {
-    resp = await fetch(url);
+    resp = await fetchMediaRef(url);
   } catch (err) {
     console.warn('[llm] media fetch error:', err);
     return { ok: false, failure: 'network' };
