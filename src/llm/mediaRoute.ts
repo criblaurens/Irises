@@ -121,14 +121,31 @@ export function mediaModelFor(
   return DEFAULT_OPENROUTER_MEDIA_MODEL;
 }
 
+/** Effective media capabilities for a candidate lane, factoring in whether a generic `openai`
+ *  primary runs a model slug known to support vision (unless the operator explicitly pinned the
+ *  lane or its media model). */
+function effectiveCapabilities(
+  candidate: LlmProvider,
+  primary: PrimaryLane,
+  env: NodeJS.ProcessEnv,
+  explicit: LlmProvider | null,
+): MediaCapabilities {
+  const base = LANE_MEDIA_CAPABILITIES[candidate];
+  if (candidate === 'openai' && !explicit && !modelEnv('openai', env)
+      && primary.provider === 'openai' && !looksMultimodal(primary.model)) {
+    return { ...base, image: false };
+  }
+  return base;
+}
+
 /**
  * Resolve the lane/model for a media turn. PURE.
  *
  * Candidate order is the primary lane first, then the lanes that can carry more media (OpenRouter,
- * Anthropic, OpenAI), so a tie stays on the configured primary. A non-primary lane is only eligible
- * when it is configured, unless the operator explicitly pinned CONVO_MEDIA_PROVIDER. The candidate
- * covering the most media kinds wins; a single kind therefore keeps the primary lane whenever it
- * supports it.
+ * Anthropic, OpenAI), so a tie stays on the configured primary. Once ANY lane has credentials, ONLY
+ * configured lanes are eligible (including the primary — a keyless primary must never win a media
+ * turn and attach blocks it cannot send or block fallback on), unless the operator explicitly pinned
+ * CONVO_MEDIA_PROVIDER. The candidate covering the most media kinds wins.
  */
 export function resolveMediaRoute(opts: ResolveMediaRouteOpts): MediaRoutePlan {
   const env = opts.env ?? process.env;
@@ -140,15 +157,15 @@ export function resolveMediaRoute(opts: ResolveMediaRouteOpts): MediaRoutePlan {
     ? [explicit]
     : [...new Set<LlmProvider>([opts.primary.provider, ...PROVIDERS])];
   // When no lane has a key at all (unit-test / unconfigured box), the key filter is moot — every
-  // call is failing or injected — so plan by capability alone. Once any lane is configured, a
-  // non-primary lane without a key is not eligible.
+  // call is failing or injected — so plan by capability alone. Once ANY lane is configured, only
+  // configured lanes are eligible (including an unconfigured primary).
   const anyConfigured = PROVIDERS.some(p => configured(p));
 
   let chosen: LlmProvider = opts.primary.provider;
   let bestScore = -1;
   for (const candidate of candidates) {
-    if (!explicit && anyConfigured && candidate !== opts.primary.provider && !configured(candidate)) continue;
-    const caps = LANE_MEDIA_CAPABILITIES[candidate];
+    if (!explicit && anyConfigured && !configured(candidate)) continue;
+    const caps = effectiveCapabilities(candidate, opts.primary, env, explicit);
     const score = kinds.reduce((n, k) => n + (caps[k] ? 1 : 0), 0);
     if (score > bestScore) {
       bestScore = score;
@@ -159,7 +176,7 @@ export function resolveMediaRoute(opts: ResolveMediaRouteOpts): MediaRoutePlan {
   // it, and the intake planner will degrade the unsupported items honestly.
   if (explicit) chosen = explicit;
 
-  const capabilities = LANE_MEDIA_CAPABILITIES[chosen];
+  const capabilities = effectiveCapabilities(chosen, opts.primary, env, explicit);
   const models: Record<LlmProvider, string> = {
     anthropic: mediaModelFor('anthropic', kinds, opts.primary, env),
     openrouter: mediaModelFor('openrouter', kinds, opts.primary, env),

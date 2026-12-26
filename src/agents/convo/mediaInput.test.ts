@@ -4,7 +4,9 @@ process.env.DATA_BACKEND = 'memory';
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { prepareMediaTurn, mediaInputEnabled } from './mediaInput.js';
 import { rememberMedia } from './mediaRecall.js';
 import type { IncomingMedia } from '../../webhook/types.js';
@@ -310,4 +312,133 @@ test('mediaInputEnabled defaults on and honors the off switch', () => {
   assert.equal(mediaInputEnabled({}), true);
   assert.equal(mediaInputEnabled({ CONVO_MEDIA_INPUT: 'off' }), false);
   assert.equal(mediaInputEnabled({ CONVO_MEDIA_INPUT: 'true' }), true);
+});
+
+test('real local PDF, text doc, and octet-stream HEIC in docs load end-to-end via fetchMediaRef', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'irises-media-test-'));
+  try {
+    const pdfPath = join(dir, 'lease.pdf');
+    const txtPath = join(dir, 'notes.txt');
+    const heicPath = join(dir, 'IMG_0001.HEIC');
+    writeFileSync(pdfPath, Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\n'));
+    writeFileSync(txtPath, 'rent is $2100 due on the 1st');
+    writeFileSync(heicPath, readFileSync('src/llm/testdata/tiny.heic'));
+
+    const plan = await prepareMediaTurn({
+      media: media({
+        docs: [
+          { url: pdfPath, mimeType: 'application/pdf' },
+          { url: txtPath, mimeType: 'application/octet-stream' },
+          // Deliberately placed in docs with octet-stream and NO filename (simulating an older bridge)
+          { url: heicPath, mimeType: 'application/octet-stream' },
+        ],
+      }),
+      text: 'read all three', chatId: 'c', primary: PRIMARY,
+      deps: { transcribe: async () => null, recall: async () => null, env: {}, configured: () => false },
+    });
+
+    assert.equal(plan.state, 'native');
+    assert.equal(plan.items.length, 3);
+    assert.equal(plan.items[0].state, 'attached');
+    assert.equal(plan.items[0].kind, 'document');
+    assert.equal(plan.items[0].block?.type, 'document');
+    assert.equal(plan.items[1].state, 'text');
+    assert.match(plan.items[1].text ?? '', /rent is \$2100/);
+    assert.equal(plan.items[2].state, 'attached', 'octet-stream HEIC in docs was reclassified & converted');
+    assert.equal(plan.items[2].kind, 'image');
+    assert.equal(plan.items[2].mimeType, 'image/jpeg');
+    assert.equal(plan.items[2].block?.type, 'image');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('magic-byte sniffing overrides a wrong image/jpeg header for HEIC, PNG, and HTML error pages', async () => {
+  const heic = readFileSync('src/llm/testdata/tiny.heic');
+  const html = Buffer.from('<!DOCTYPE html><html><body>403 Forbidden</body></html>');
+  const plan = await prepareMediaTurn({
+    media: media({
+      images: [
+        { url: 'mislabeled-heic', mimeType: 'image/jpeg' },
+        { url: 'mislabeled-png', mimeType: 'image/jpeg' },
+        { url: 'html-page', mimeType: 'image/jpeg' },
+      ],
+    }),
+    text: 'check these', chatId: 'c', primary: PRIMARY,
+    deps: deps({
+      'mislabeled-heic': { ok: true, media: { base64: heic.toString('base64'), mime: 'image/jpeg', bytes: heic.length } },
+      'mislabeled-png': { ok: true, media: { base64: 'iVBORw0KGgo=', mime: 'image/jpeg', bytes: 8 } },
+      'html-page': { ok: true, media: { base64: html.toString('base64'), mime: 'image/jpeg', bytes: html.length } },
+    }),
+  });
+  assert.equal(plan.items[0].state, 'attached');
+  assert.equal(plan.items[0].mimeType, 'image/jpeg');
+  assert.equal(plan.items[1].state, 'attached');
+  assert.equal(plan.items[1].mimeType, 'image/png', 'PNG magic bytes override wrong image/jpeg header');
+  assert.equal(plan.items[2].state, 'lost', 'HTML error page is rejected instead of sent as image/jpeg');
+  assert.equal(plan.items[2].reason, 'unfetchable');
+});
+
+test('post-fetch routing ignores plain text docs and failed fetches when picking the lane', async () => {
+  // Plain .txt + image on openai primary (with anthropic also configured): .txt needs no native
+  // document block, so the turn stays on the openai primary instead of hijacking to anthropic.
+  const txtPlusImg = await prepareMediaTurn({
+    media: media({
+      images: [{ url: 'img', mimeType: 'image/png' }],
+      docs: [{ url: 'txt', mimeType: 'text/plain', filename: 'notes.txt' }],
+    }),
+    text: 'check both', chatId: 'c', primary: { provider: 'openai', model: 'gpt-5.6-luna' },
+    deps: {
+      fetchMedia: async url => (url === 'img' ? png() : textFile('hello world')),
+      transcribe: async () => null, recall: async () => null, env: {},
+      configured: p => p === 'openai' || p === 'anthropic',
+    },
+  });
+  assert.equal(txtPlusImg.route?.provider, 'openai', 'text doc does not force a switch off openai primary');
+
+  // Failed audio + surviving image on anthropic primary (with openrouter configured): failed audio
+  // does not hijack the surviving photo onto openrouter.
+  const failedAudioPlusImg = await prepareMediaTurn({
+    media: media({
+      images: [{ url: 'img', mimeType: 'image/png' }],
+      audio: [{ url: 'dead-audio', mimeType: 'audio/mp4' }],
+    }),
+    text: 'look', chatId: 'c', primary: PRIMARY,
+    deps: {
+      fetchMedia: async url => (url === 'img' ? png() : lost('expired')),
+      transcribe: async () => null, recall: async () => null, env: {},
+      configured: p => p === 'anthropic' || p === 'openrouter',
+    },
+  });
+  assert.equal(failedAudioPlusImg.route?.provider, 'anthropic', 'lost audio does not hijack the surviving image');
+});
+
+test('a recalled unviewable video names media_scope "earlier" and exposes recalledMedia', async () => {
+  const handle = '+15559000099';
+  const chatId = 'chat-recall-unviewable';
+  await rememberMedia(handle, chatId, media({ video: [{ url: 'vid', mimeType: 'video/mp4', filename: 'clip.mp4' }] }));
+  const plan = await prepareMediaTurn({
+    media: empty(), text: 'what happened in that video', handle, chatId, primary: PRIMARY,
+    deps: {
+      fetchMedia: async () => video(), transcribe: async () => null,
+      env: { CONVO_MEDIA_PROVIDER: 'anthropic' }, configured: () => false,
+    },
+  });
+  assert.equal(plan.items[0].state, 'unviewable');
+  assert.match(plan.note, /delegate_to_ops with media_scope "earlier"/);
+  assert.equal(plan.recalledMedia?.video.length, 1);
+});
+
+test('prepareMediaTurn aborts promptly when the caller signal is already aborted', async () => {
+  const ac = new AbortController();
+  ac.abort(new Error('superseded'));
+  await assert.rejects(
+    () => prepareMediaTurn({
+      media: media({ images: [{ url: 'img', mimeType: 'image/png' }] }),
+      text: 'what is this', chatId: 'c', primary: PRIMARY,
+      signal: ac.signal,
+      deps: deps({ img: png() }),
+    }),
+    /superseded/,
+  );
 });

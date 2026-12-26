@@ -90,21 +90,82 @@ test('when deeper work needs the engine, the attached photo still rides the dele
   assert.equal(res.delegatedTask!.media?.images[0].url, 'test://receipt.png');
 });
 
-test('a media-grounded answer is not force-delegated by the reach judge', async () => {
-  setReachJudgeForTests(() => 'reach');
+test('a media-grounded read stands down via the media-aware reach judge, while external reach still delegates with the photo', async () => {
+  const seenOpts: Array<{ text: string; hasAttachedMedia?: boolean }> = [];
+  setReachJudgeForTests((text, opts) => {
+    seenOpts.push({ text, hasAttachedMedia: opts?.hasAttachedMedia });
+    // Simulates the real media-aware judge: reading the attached photo is 'none', while asking
+    // for current external pricing beyond the photo is 'reach'.
+    if (opts?.hasAttachedMedia && /what does this say/i.test(text)) return 'none';
+    return 'reach';
+  });
   try {
-    const chatId = randomUUID();
-    let calls = 0;
-    const res = await chat(chatId, 'what does this say', imageMedia(), ctx, async () => {
-      calls++;
+    // 1. Reading the photo itself → judge sees hasAttachedMedia:true and says 'none' → direct answer ships.
+    const chatId1 = randomUUID();
+    let calls1 = 0;
+    const res1 = await chat(chatId1, 'what does this say', imageMedia(), ctx, async () => {
+      calls1++;
       return reply('it is a receipt for $42');
     }, fakeDeps());
-    assert.match(res.text ?? '', /receipt for \$42/);
-    assert.equal(calls, 1, 'the direct answer shipped; no forced-delegation outcome pass');
+    assert.match(res1.text ?? '', /receipt for \$42/);
+    assert.equal(res1.delegatedTask, null);
+    assert.equal(calls1, 1);
+    assert.equal(seenOpts.at(-1)?.hasAttachedMedia, true);
+
+    // 2. External reach ask beside a photo ("how much is this on Amazon right now") → judge says 'reach'
+    //    → routing gate forces delegation AND attaches the photo to the forced task.
+    const chatId2 = randomUUID();
+    const res2 = await chat(chatId2, 'how much is this on Amazon right now', imageMedia(), ctx, async () => {
+      return reply('probably around $50');
+    }, fakeDeps());
+    assert.ok(res2.delegatedTask, 'external reach beyond the photo still triggers the routing floor');
+    assert.equal(res2.delegatedTask!.media?.images.length, 1, 'forced delegation carries the photo');
+
+    // 3. A voice memo asking for live weather → hasAttachedMedia is FALSE (it is their spoken words),
+    //    so the routing gate still catches it and forces delegation.
+    const chatId3 = randomUUID();
+    const voiceMedia: IncomingMedia = { ...emptyMedia(), audio: [{ url: 'test://memo.ogg', mimeType: 'audio/ogg' }] };
+    const res3 = await chat(chatId3, '', voiceMedia, ctx, async () => {
+      return reply('probably sunny');
+    }, {
+      ...fakeDeps(),
+      fetchMedia: async () => ({ ok: true, media: { base64: 'AAA=', mime: 'audio/ogg', bytes: 2 } }),
+      transcribe: async () => 'what is the weather in Tokyo right now',
+    });
+    assert.equal(seenOpts.at(-1)?.hasAttachedMedia, false, 'voice memo transcript does not disable reach');
+    assert.ok(res3.delegatedTask, 'voice memo asking for live weather still triggers the routing floor');
   } finally {
     setReachJudgeForTests(null);
     clearReachClassifyCache();
   }
+});
+
+test('delegating with media_scope "this_turn" on a recalled-media turn still forwards the recalled file', async () => {
+  const chatId = randomUUID();
+  const handle = `+1555700${Math.floor(Math.random() * 9000 + 1000)}`;
+  const c: ChatContext = { ...ctx, senderHandle: handle };
+  // Turn 1: send a photo (stashed by rememberMedia).
+  await chat(chatId, 'check this out', imageMedia(), c, async () => reply('nice receipt'), fakeDeps());
+
+  // Turn 2: refer back to the photo and delegate with media_scope "this_turn".
+  const res = await chat(chatId, 'check the price on that photo online', emptyMedia(), c, async () => ({
+    text: JSON.stringify({
+      confidence_level: 85,
+      tool_calls: [{ name: 'delegate_to_ops', args: { kind: 'web_research', media_scope: 'this_turn', request: 'check the receipt price online' } }],
+      bubbles: [{ text: 'lemme check that', re: null }],
+    }),
+    toolCalls: [{ name: 'delegate_to_ops', input: { kind: 'web_research', media_scope: 'this_turn', request: 'check the receipt price online' } }],
+    stopReason: 'end_turn', truncated: false, provider: 'anthropic', model: 'test',
+  }), {
+    fetchMedia: async () => ({ ok: true, media: { base64: 'iVBORw0KGgo=', mime: 'image/png', bytes: 12 } }),
+    transcribe: async () => null,
+    env: {},
+    configured: () => false,
+  });
+
+  assert.ok(res.delegatedTask, 'delegation ran');
+  assert.equal(res.delegatedTask!.media?.images.length, 1, 'recalled photo rides along even when media_scope is this_turn');
+  assert.equal(res.delegatedTask!.media?.images[0].url, 'test://receipt.png');
 });
 
 test('CONVO_MEDIA_INPUT=off restores the old text note and the delegate path', async () => {

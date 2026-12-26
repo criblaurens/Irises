@@ -33,3 +33,25 @@ test('a non-HEIC image passes through untouched', async () => {
   assert.equal(out.mime, 'image/jpeg');
   assert.equal(out.converted, false);
 });
+
+function makeFtyp(major: string, compat: string[]): Buffer {
+  const size = 16 + compat.length * 4;
+  const buf = Buffer.alloc(size);
+  buf.writeUInt32BE(size, 0);
+  buf.write('ftyp', 4, 'latin1');
+  buf.write(major, 8, 'latin1');
+  compat.forEach((b, i) => buf.write(b, 16 + i * 4, 'latin1'));
+  return buf;
+}
+
+test('looksLikeHeic distinguishes AVIF (mif1+avif) from HEIC and inspects compatible brands', () => {
+  assert.equal(looksLikeHeic(makeFtyp('mif1', ['mif1', 'avif', 'miaf'])), false, 'AVIF with mif1 major brand is NOT HEIC');
+  assert.equal(looksLikeHeic(makeFtyp('avif', ['avif', 'mif1'])), false, 'AVIF major brand is NOT HEIC');
+  assert.equal(looksLikeHeic(makeFtyp('miaf', ['miaf', 'heic'])), true, 'HEIC in compatible brands is detected');
+  assert.equal(looksLikeHeic(makeFtyp('mif1', ['mif1', 'hevc'])), true, 'mif1 + hevc is HEIC');
+  assert.equal(looksLikeHeic(makeFtyp('mif1', [])), true, 'bare mif1 without conflicting codec brand stays HEIF');
+});
+
+test('convertHeicToJpeg refuses inputs above the safe decode cap', async () => {
+  await assert.rejects(() => convertHeicToJpeg(HEIC, 0.9, 100), /exceeds safe decode limit/);
+});

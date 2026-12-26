@@ -2309,6 +2309,8 @@ function buildForcedTask(opts: {
   replyToMessageId?: string;
   originConfidence?: number;
   memoryHits?: number;
+  media?: IncomingMedia;
+  recalledAgeMs?: number;
 }): OpsTask {
   return {
     id: randomUUID(),
@@ -2330,6 +2332,8 @@ function buildForcedTask(opts: {
     attempt: 1,
     originConfidence: opts.originConfidence,
     memoryHits: opts.memoryHits ?? 0,
+    ...(opts.media && hasMedia(opts.media) ? { media: opts.media } : {}),
+    ...(opts.recalledAgeMs !== undefined ? { recalledAgeMs: opts.recalledAgeMs } : {}),
     createdAt: Date.now(),
   };
 }
@@ -3410,6 +3414,7 @@ interface DispatchContext {
   chatContext: ChatContext | undefined;
   textToSend: string;
   media: IncomingMedia;
+  recalledMedia?: { media: IncomingMedia; ageMs: number };
   userTz: string | undefined;
   /** Whether a create's `distinct` claim (this one serves another purpose than the reminder it
    *  collides with) is honored. Off on a pass that has not yet shown the model what its create
@@ -3685,6 +3690,11 @@ async function dispatchToolCalls(calls: LlmToolCall[], effects: TurnEffects, ctx
       if (opsMediaScope !== 'none') {
         if (opsMediaScope !== 'earlier' && hasMedia(media)) {
           opsMedia = media;
+        } else if (opsMediaScope !== 'earlier' && ctx.recalledMedia && hasMedia(ctx.recalledMedia.media)) {
+          // This turn recalled an earlier file natively into Convo's message, so even if the model
+          // wrote `media_scope: "this_turn"` (or omitted it), forward that recalled file to Ops.
+          opsMedia = ctx.recalledMedia.media;
+          opsRecalledAgeMs = ctx.recalledMedia.ageMs;
         } else if (opsMediaScope === 'earlier' && handle) {
           const rec = await recallMedia(handle, chatId);
           if (rec && Date.now() - rec.at <= MEDIA_RECALL_TTL_MS) {
@@ -3967,10 +3977,13 @@ export async function processConvoResult(args: {
   // The turn's convo-call count (ConvoCallBudget), handed down by whichever pass recursed, never by
   // an outside caller: the first pass makes it, counting its own draft.
   callBudget?: ConvoCallBudget;
-  /** True when this turn's attachment content is actually visible to Convo (attached block, decoded
-   *  document text, or a voice transcript). The routing gate's reach judge then treats reading the
-   *  attachment as in-hand rather than as reach, so a native media answer is not force-delegated. */
+  /** True when this turn's non-audio attachment content is actually visible to Convo (attached
+   *  photo/video/PDF or decoded document text). The routing gate's reach judge then treats reading
+   *  the attachment as in-hand while still catching external reach asks beyond it. */
   mediaGrounded?: boolean;
+  /** Earlier media recalled onto this turn by mediaInput.ts, so delegation and forced floors can
+   *  forward it cleanly even when `media` on the current message is empty. */
+  recalledMedia?: { media: IncomingMedia; ageMs: number };
   // True when an EARLIER pass of this same user-visible turn already spent its one corrective
   // re-ask (either guard's). Set by whichever pass recursed, never by an outside caller. The quiet
   // guard on this pass then evaluates and reports as usual — it is the shipping reply, so somebody
@@ -4348,7 +4361,7 @@ export async function processConvoResult(args: {
   const passStart = effects.results.length;
   const carriedCalls = effects.dispatched.map(k => k.slice(0, k.indexOf(':')));
   const { recallQuery, errorLogLimit } = await dispatchToolCalls(ordered.calls, effects, {
-    chatId, handle, chatContext, textToSend, media, userTz: args.userTz,
+    chatId, handle, chatContext, textToSend, media, recalledMedia: args.recalledMedia, userTz: args.userTz,
     // A create's `distinct` claim is honored only on the outcome pass, the one pass that has shown
     // the model what the create collides with. Written on any other pass, it is written blind.
     honorDistinct: !!args.outcomePass,
@@ -4804,13 +4817,12 @@ export async function processConvoResult(args: {
     let salvagedDraft = false;
     // Does this turn need reach she lacks? A link or a path says so outright; otherwise the reach
     // judge decides (convo/reachClassify.ts), warmed at the door so its verdict is already here.
-    // Anything short of a confident `reach` is her call, and the gate stands down.
-    const mediaGroundedNow = args.mediaGrounded ?? hasMedia(media);
+    // On a media-grounded turn, `hasAttachedMedia: true` gives the judge REACH_CLASSIFY_MEDIA_NOTE
+    // so reading the attached file returns `none` while external asks beyond the file (live prices,
+    // weather, inbox, flight status) still return `reach` and stay protected by the routing floor.
+    const mediaGroundedNow = args.mediaGrounded === true;
     const reach = await turnNeedsReach({ chatId, handle, hasAttachedMedia: mediaGroundedNow }, lastUser, args.typedText ?? lastUser);
-    // A confident judge `reach` on a turn whose attachment is already visible to Convo is the file
-    // the ask is about, not a look-up: stand down deterministically so a native media answer is
-    // never discarded for a delegation round trip. A structural link or named path still forces.
-    if (!reach.needs || (mediaGroundedNow && reach.reach !== 'structural')) {
+    if (!reach.needs) {
       decision = 'not_needed';
     } else if (alreadyRunning || isDuplicateDelegation(chatId, 'general', lastUser) === 'in_flight') {
       decision = 'skipped_in_flight';
@@ -4840,6 +4852,8 @@ export async function processConvoResult(args: {
         // dana is this?" from the engine a minute later. Beside the brief, not inside it — the gate's
         // own brief stays byte-identical, and her memory stays off the walled-URL scan surface.
         const held = heldForOps(turnHits);
+        const turnMedia = hasMedia(media) ? media : args.recalledMedia?.media;
+        const turnRecalledAge = hasMedia(media) ? undefined : args.recalledMedia?.ageMs;
         const forced = buildForcedTask({
           chatId, agentHandle: chatContext.senderHandle, request: lastUser,
           metaPrompt: `The user asked: "${lastUser}". This needs real, grounded data (the web, their own email, or their own past chats) — do NOT answer from general knowledge. Use the right tools and return only grounded facts; if you can't find it, say so.`,
@@ -4847,6 +4861,8 @@ export async function processConvoResult(args: {
           replyToMessageId: chatContext?.incomingMessageId,
           originConfidence: reply.confidenceLevel,
           memoryHits: held.count,
+          media: turnMedia,
+          recalledAgeMs: turnRecalledAge,
         });
         if (await parkedForcedSetup(forced)) {
           decision = 'delegated';
@@ -4910,6 +4926,8 @@ export async function processConvoResult(args: {
       // Same kind-agnostic dedup pair as the gate: never stack a forced task on a run already going.
       if (falsely.length && !hasInFlightRequest(chatId, ask)
           && isDuplicateDelegation(chatId, 'general', ask) !== 'in_flight') {
+        const turnMedia = hasMedia(media) ? media : args.recalledMedia?.media;
+        const turnRecalledAge = hasMedia(media) ? undefined : args.recalledMedia?.ageMs;
         const forced = buildForcedTask({
           chatId, agentHandle: chatContext.senderHandle, request: ask,
           // "set up" as well as "found": the same false refusal covers an ask to prepare the engine's
@@ -4917,6 +4935,8 @@ export async function processConvoResult(args: {
           metaPrompt: `The user asked: "${ask}". A draft reply wrongly told them this was impossible from here — it is not: you are running on their machine with the tools for it, and anything the ask wants set up on your own side is yours to set up. Actually carry the request out with the right tool and report only what you really did and found. If a tool genuinely fails, say precisely what failed; never claim the request itself can't be done.`,
           replyToMessageId: chatContext?.incomingMessageId,
           originConfidence: reply.confidenceLevel,
+          media: turnMedia,
+          recalledAgeMs: turnRecalledAge,
         });
         if (await parkedForcedSetup(forced)) {
           record({ type: 'event', label: 'convo:false_refusal', chatId, handle, detail: { classes: falsely, parked: true } });

@@ -17,6 +17,7 @@
 // that ships a new field is visible in diagnostics instead of being a silent forward (the
 // incident-06889fa blind spot) and instead of being a 400 that drops a real message on the floor.
 import { emptyMedia, type IncomingMedia, type ReplyTo } from '../../webhook/types.js';
+import { mimeFromExtension } from '../../llm/localMedia.js';
 
 /** The payload version this door understands. A sender declaring the same MAJOR is compatible;
  *  a minor bump (1.4) is a sender with extra fields we ignore, which is fine by construction. */
@@ -78,15 +79,21 @@ export function normalizeTimestamp(raw: unknown, nowMs: number = Date.now()): nu
   return ms;
 }
 
-/** Map the plugin's media list into IncomingMedia buckets by mime type. hermes forwards LOCAL
- *  cached paths (same-box deployments: the engine itself re-reads them during delegation);
- *  OpenClaw forwards its staging URLs/paths. Never logged — paths/URLs may embed credentials. */
+/** Map the plugin's media list into IncomingMedia buckets by mime type (falling back to filename or
+ *  path/URL extension when the bridge sends a generic `application/octet-stream`, e.g. iPhone HEIC
+ *  photos sent as files). hermes forwards LOCAL cached paths (same-box deployments: the engine
+ *  itself re-reads them during delegation); OpenClaw forwards its staging URLs/paths. Never logged
+ *  — paths/URLs may embed credentials. */
 export function mapBridgeMedia(items: BridgeInbound['media']): IncomingMedia {
   const media = emptyMedia();
   for (const m of items ?? []) {
     const url = m.url || m.path;
     if (!url) continue;
-    const mime = m.mimeType || m.mime_type || 'application/octet-stream';
+    const rawMime = (m.mimeType || m.mime_type || '').split(';')[0].trim().toLowerCase();
+    const inferred = (!rawMime || rawMime === 'application/octet-stream')
+      ? (m.filename && mimeFromExtension(m.filename)) || mimeFromExtension(url)
+      : null;
+    const mime = inferred || m.mimeType || m.mime_type || 'application/octet-stream';
     const entry = { url, mimeType: mime, filename: m.filename };
     if (mime.startsWith('image/')) media.images.push(entry);
     else if (mime.startsWith('audio/')) media.audio.push(entry);

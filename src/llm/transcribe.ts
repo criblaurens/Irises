@@ -57,11 +57,20 @@ export function formatFromMime(mime: string): string {
   return 'm4a';
 }
 
+/** Hard wall-clock cap on a single transcription attempt so a stalling upstream never wedges the
+ *  per-chat mouth lock. */
+const TRANSCRIBE_TIMEOUT_MS = 45_000;
+
 /**
  * Fetch a voice-memo URL and transcribe it through OpenRouter audio input.
  * Returns the transcript text, or null on any failure (callers degrade gracefully).
  */
-export async function transcribeAudio(url: string, mimeType = 'audio/mp4'): Promise<string | null> {
+export async function transcribeAudio(
+  url: string,
+  mimeType = 'audio/mp4',
+  opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<string | null> {
+  if (opts.signal?.aborted) return null;
   const client = transcribeClient();
   if (!client) {
     console.error('[transcribe] no OPENROUTER_API_KEY or OPENAI_API_KEY — cannot transcribe voice memos');
@@ -71,8 +80,14 @@ export async function transcribeAudio(url: string, mimeType = 'audio/mp4'): Prom
     });
     return null;
   }
+  const timeoutMs = opts.timeoutMs ?? TRANSCRIBE_TIMEOUT_MS;
+  const ctl = new AbortController();
+  const onCallerAbort = () => ctl.abort(opts.signal?.reason);
+  if (opts.signal) opts.signal.addEventListener('abort', onCallerAbort, { once: true });
+  const timer = timeoutMs > 0 ? setTimeout(() => ctl.abort(new Error(`transcription timed out after ${timeoutMs}ms`)), timeoutMs) : undefined;
+  (timer as { unref?: () => void } | undefined)?.unref?.();
   try {
-    const resp = await fetchMediaRef(url);
+    const resp = await fetchMediaRef(url, { signal: ctl.signal, timeoutMs });
     if (!resp.ok) {
       console.error(`[transcribe] failed to fetch audio: ${resp.status}`);
       reportError({
@@ -96,7 +111,7 @@ export async function transcribeAudio(url: string, mimeType = 'audio/mp4'): Prom
       model: TRANSCRIBE_MODEL,
       messages: [{ role: 'user', content: content as OpenAI.Chat.Completions.ChatCompletionContentPart[] }],
       max_tokens: TRANSCRIBE_MAX_TOKENS,
-    });
+    }, { signal: ctl.signal });
 
     const choice = completion.choices[0];
     const finishReason = choice?.finish_reason ?? null;
@@ -123,8 +138,12 @@ export async function transcribeAudio(url: string, mimeType = 'audio/mp4'): Prom
     console.log(`[transcribe] "${text.substring(0, 50)}..."`);
     return finishReason === 'length' ? text + CUTOFF_NOTE : text;
   } catch (err) {
+    if (opts.signal?.aborted) return null;
     console.error('[transcribe] error:', err);
     reportError({ source: 'mm', category: 'transcription_failure', err, detail: { model: TRANSCRIBE_MODEL } });
     return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+    opts.signal?.removeEventListener('abort', onCallerAbort);
   }
 }

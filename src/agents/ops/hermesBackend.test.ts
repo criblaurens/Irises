@@ -287,6 +287,27 @@ test('inlineLocalImage: a HEIC local image is converted to a JPEG data URL for t
   const data = await inlineLocalImage({ url: 'data:image/heic;base64,' + heic.toString('base64'), mimeType: 'image/heic' }, async () => Buffer.alloc(0));
   assert.ok('url' in data);
   assert.match(data.url, /^data:image\/jpeg;base64,/);
+  // Mislabeled data:image/jpeg carrying HEIC bytes is still sniffed and converted.
+  const mislabeled = await inlineLocalImage({ url: 'data:image/jpeg;base64,' + heic.toString('base64'), mimeType: 'image/jpeg' }, async () => Buffer.alloc(0));
+  assert.ok('url' in mislabeled);
+  assert.match(mislabeled.url, /^data:image\/jpeg;base64,/);
+  assert.notEqual(mislabeled.url, 'data:image/jpeg;base64,' + heic.toString('base64'), 'raw HEIC bytes were converted to JPEG');
+  // Remote HEIC uses injected fetchFn instead of bare global fetch.
+  let fetchedUrl = '';
+  const remote = await inlineLocalImage(
+    { url: 'https://cdn.example/IMG_0001.heic', mimeType: 'image/heic' },
+    async () => Buffer.alloc(0),
+    5_000_000,
+    {
+      fetchFn: (async (u: RequestInfo | URL) => {
+        fetchedUrl = String(u);
+        return new Response(new Uint8Array(heic), { status: 200, headers: { 'content-type': 'image/heic' } });
+      }) as typeof fetch,
+    },
+  );
+  assert.equal(fetchedUrl, 'https://cdn.example/IMG_0001.heic');
+  assert.ok('url' in remote);
+  assert.match(remote.url, /^data:image\/jpeg;base64,/);
 });
 
 test('inlineLocalImage: http(s)/data URLs pass straight through, unread', async () => {

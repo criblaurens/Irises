@@ -18,7 +18,8 @@ import { DEFAULT_TZ, zoneOffsetMs } from '../../pipeline/zonedTime.js';
 import { dataTag } from '../../llm/promptTag.js';
 import { record } from '../../diagnostics/trace.js';
 import { coerceBridgeSendResult } from '../../channels/bridge/contract.js';
-import { isHeicMime, looksLikeHeic, convertHeicToJpeg } from '../../llm/heic.js';
+import { isHeicMime, looksLikeHeic, convertHeicToJpeg, MAX_HEIC_INPUT_BYTES } from '../../llm/heic.js';
+import { REMOTE_MEDIA_FETCH_TIMEOUT_MS, mimeFromExtension } from '../../llm/localMedia.js';
 import type { OpsTask } from '../types.js';
 
 /** Injectable impure edges — the repo's DI testing convention (no module mocks). */
@@ -318,19 +319,27 @@ export async function inlineLocalImage(
   m: { url: string; mimeType?: string; filename?: string },
   readFile: (path: string) => Promise<Buffer>,
   maxBytes = 5_000_000,
+  opts: { fetchFn?: typeof fetch; signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<{ url: string } | { note: string }> {
   const basename = m.filename || m.url.split('/').pop() || 'image';
   const skipped = { note: `attached image '${basename}' couldn't be read (skipped)` };
 
-  // A data: URL carrying HEIC (the provider can't read it) is converted like a local file; every
-  // other data: URL still passes through untouched.
+  // A data: URL carrying HEIC (either declared or sniffed — even if mislabeled as image/jpeg) is
+  // converted like a local file; every other data: URL passes through untouched.
   if (/^data:/i.test(m.url)) {
-    const dataMime = /^data:([^;,]+)/i.exec(m.url)?.[1] ?? '';
-    if (isHeicMime(m.mimeType) || isHeicMime(dataMime)) {
-      const g = /^data:([^;,]+)?(;base64)?,([\s\S]*)$/i.exec(m.url);
-      if (!g || !g[2]) return skipped;
+    const g = /^data:([^;,]+)?(;base64)?,([\s\S]*)$/i.exec(m.url);
+    const dataMime = g?.[1] ?? '';
+    const isBase64 = Boolean(g?.[2]);
+    const payload = g?.[3] ?? '';
+    const sniffedHeic = isBase64 && payload.length >= 16
+      ? looksLikeHeic(Buffer.from(payload.slice(0, 128), 'base64'))
+      : false;
+    if (isHeicMime(m.mimeType) || isHeicMime(dataMime) || sniffedHeic) {
+      if (!isBase64) return skipped;
       try {
-        const jpeg = await convertHeicToJpeg(Buffer.from(g[3], 'base64'));
+        const raw = Buffer.from(payload, 'base64');
+        if (!raw.length || raw.length > MAX_HEIC_INPUT_BYTES) return skipped;
+        const jpeg = await convertHeicToJpeg(raw);
         if (!jpeg.length || jpeg.length > maxBytes) return skipped;
         return { url: `data:image/jpeg;base64,${jpeg.toString('base64')}` };
       } catch {
@@ -342,16 +351,34 @@ export async function inlineLocalImage(
   if (/^https?:/i.test(m.url)) {
     const maybeHeic = isHeicMime(m.mimeType) || /\.(heic|heif)(?:$|[?#])/i.test(m.url) || /\.(heic|heif)$/i.test(m.filename || '');
     if (!maybeHeic) return { url: m.url };
+    const fetchFn = opts.fetchFn ?? fetch;
+    const timeoutMs = opts.timeoutMs ?? REMOTE_MEDIA_FETCH_TIMEOUT_MS;
+    const ctl = new AbortController();
+    const onCallerAbort = () => ctl.abort(opts.signal?.reason);
+    if (opts.signal?.aborted) return skipped;
+    if (opts.signal) opts.signal.addEventListener('abort', onCallerAbort, { once: true });
+    const timer = timeoutMs > 0 ? setTimeout(() => ctl.abort(new Error(`remote HEIC fetch timed out after ${timeoutMs}ms`)), timeoutMs) : undefined;
+    (timer as { unref?: () => void } | undefined)?.unref?.();
     try {
-      const resp = await fetch(m.url);
+      const resp = await fetchFn(m.url, { signal: ctl.signal });
       if (!resp.ok) return skipped;
+      const declaredLen = Number(resp.headers.get('content-length') || 0);
+      if (Number.isFinite(declaredLen) && declaredLen > MAX_HEIC_INPUT_BYTES) return skipped;
       const buf = Buffer.from(await resp.arrayBuffer());
-      if (!buf.length || buf.length > 25_000_000) return skipped;
+      if (!buf.length || buf.length > MAX_HEIC_INPUT_BYTES) return skipped;
+      const sniffed = sniffImageMime(buf);
+      if (sniffed && !looksLikeHeic(buf)) {
+        if (buf.length > maxBytes) return skipped;
+        return { url: `data:${sniffed};base64,${buf.toString('base64')}` };
+      }
       const jpeg = await convertHeicToJpeg(buf);
       if (!jpeg.length || jpeg.length > maxBytes) return skipped;
       return { url: `data:image/jpeg;base64,${jpeg.toString('base64')}` };
     } catch {
       return skipped;
+    } finally {
+      if (timer) clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', onCallerAbort);
     }
   }
   try {
@@ -361,7 +388,7 @@ export async function inlineLocalImage(
     // it to JPEG here so a forwarded iPhone photo reaches Hermes's model instead of being skipped.
     const heic = isHeicMime(m.mimeType) || /\.(heic|heif)(?:$|[?#])/i.test(m.url) || /\.(heic|heif)$/i.test(m.filename || '') || looksLikeHeic(buf);
     if (heic) {
-      if (buf.length > 25_000_000) return skipped;
+      if (buf.length > MAX_HEIC_INPUT_BYTES) return skipped;
       try {
         const jpeg = await convertHeicToJpeg(buf);
         if (!jpeg.length || jpeg.length > maxBytes) return skipped;
@@ -373,7 +400,8 @@ export async function inlineLocalImage(
     // The cap is about the REQUEST: base64 inflates by a third and hermes's API server rejects
     // oversized bodies, which would fail the delegation instead of just losing the image.
     if (buf.length > maxBytes) return skipped;
-    const mime = m.mimeType && m.mimeType.startsWith('image/') ? m.mimeType : sniffImageMime(buf);
+    // Trust magic bytes first so a PNG mislabeled as image/jpeg never 400s downstream.
+    const mime = sniffImageMime(buf) || (m.mimeType && m.mimeType.startsWith('image/') ? m.mimeType : null);
     if (!mime) return skipped;
     return { url: `data:${mime};base64,${buf.toString('base64')}` };
   } catch {
@@ -686,8 +714,16 @@ export class HermesBackend implements EngineBackend {
     // reads those into data: URLs). Audio/video/docs can't be inlined on this endpoint — pass their
     // URLs in text for hermes's OWN tools to fetch/read/transcribe.
     const media = task.media;
-    const images = media?.images ?? [];
-    const others = [...(media?.audio ?? []), ...(media?.video ?? []), ...(media?.docs ?? [])];
+    const isImageLikeDoc = (d: { url: string; mimeType?: string; filename?: string }): boolean => {
+      const m = (d.mimeType || '').toLowerCase();
+      if (m.startsWith('image/')) return true;
+      const extMime = (d.filename && mimeFromExtension(d.filename)) || mimeFromExtension(d.url);
+      return Boolean(extMime && extMime.startsWith('image/'));
+    };
+    const docImages = (media?.docs ?? []).filter(isImageLikeDoc);
+    const nonImageDocs = (media?.docs ?? []).filter(d => !isImageLikeDoc(d));
+    const images = [...(media?.images ?? []), ...docImages];
+    const others = [...(media?.audio ?? []), ...(media?.video ?? []), ...nonImageDocs];
     // Header FIRST, prompt untouched below it: the engine's standing doctrine lives in its own
     // SOUL.md (hermesDoctrine.ts), and this restates the essentials on every run so an engine that
     // never got onboarded still gets the limits and the reply shape. Media notes go after the prompt,
@@ -696,7 +732,9 @@ export class HermesBackend implements EngineBackend {
     // Fenced (attachments.ts): filenames/mime/URLs are sender-chosen strings landing after the output
     // contract, i.e. the prompt's most obeyed position.
     text += renderAttachmentBlock(others);
-    const inlined = await Promise.all(images.map(m => inlineLocalImage(m, this.deps.readFile)));
+    const inlined = await Promise.all(
+      images.map(m => inlineLocalImage(m, this.deps.readFile, 5_000_000, { fetchFn: this.deps.fetchFn, signal: ctx.signal })),
+    );
     const blocks = inlined.filter((r): r is { url: string } => 'url' in r)
       .map(r => ({ type: 'image_url', image_url: { url: r.url } }));
     const notes = inlined.filter((r): r is { note: string } => 'note' in r).map(r => r.note);

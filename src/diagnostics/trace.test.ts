@@ -22,3 +22,46 @@ test('system prompts, responses and raw payloads are recorded verbatim by defaul
   assert.ok(!String(ev.system).includes('…[+'), 'no truncation marker expected');
   clearTraces();
 });
+
+test('binary base64 media payloads in messages and rawRequest are redacted while text stays verbatim', () => {
+  clearTraces();
+  const bigB64 = 'A'.repeat(20_000);
+  const longText = 'T'.repeat(10_000);
+  record({
+    type: 'llm', role: 'convo', label: 'convo', chatId: 'c-media-trace',
+    system: longText,
+    messages: [{
+      role: 'user',
+      content: [
+        { type: 'image', url: `data:image/jpeg;base64,${bigB64}`, mimeType: 'image/jpeg' },
+        { type: 'document', mediaType: 'application/pdf', data: bigB64 },
+        { type: 'audio', mimeType: 'audio/mp4', data: bigB64, format: 'm4a' },
+        { type: 'text', text: longText },
+      ],
+    }],
+    rawRequest: {
+      model: 'claude-sonnet-5',
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: bigB64 } },
+          { type: 'input_audio', input_audio: { data: bigB64, format: 'm4a' } },
+          { type: 'image_url', image_url: { url: `data:image/png;base64,${bigB64}` } },
+          { type: 'text', text: longText },
+        ],
+      }],
+    },
+    response: longText,
+  });
+
+  const ev = getTraces().at(-1)!;
+  assert.equal(ev.system, longText, 'plain text system stays verbatim');
+  assert.equal(ev.response, longText, 'plain text response stays verbatim');
+
+  const serialized = JSON.stringify(ev);
+  assert.ok(!serialized.includes(bigB64), 'no multi-KB base64 payload survives in the trace');
+  assert.ok(serialized.includes('omitted 20000 chars'), 'data URL redaction preserves size metadata');
+  assert.ok(serialized.includes('[base64 omitted: 20000 chars'), 'raw base64 field redaction preserves size metadata');
+  assert.ok(serialized.includes(longText), 'text blocks inside messages/rawRequest stay verbatim');
+  clearTraces();
+});

@@ -27,19 +27,54 @@ export function isHeicMime(mime: string | undefined | null): boolean {
   return /^image\/(?:heic|heif|heic-sequence|heif-sequence)$/i.test(bare);
 }
 
-const HEIC_BRANDS = new Set(['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'hevm', 'hevs', 'mif1', 'msf1']);
+// Explicit HEVC-in-HEIF brands (ISO/IEC 23008-12).
+const HEIC_SPECIFIC_BRANDS = new Set(['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'hevm', 'hevs']);
+// Generic HEIF structural major brands — shared by AVIF, AVCI, JPEG-in-HEIF, etc., so they only
+// mean HEIC when no explicit non-HEIC codec brand appears in the compatible-brands list.
+const HEIF_GENERIC_BRANDS = new Set(['mif1', 'msf1']);
+const NON_HEIC_IMAGE_BRANDS = new Set(['avif', 'avis', 'avci', 'avcs', 'jxl ', 'jpeg']);
 
-/** Magic-byte check for an ISO-BMFF container carrying a HEIC/HEIF brand (some bridges send
- *  octet-stream or no mime type at all). */
+/** Max compressed HEIC input we hand to pure-JS/WASM libheif (decoded RGBA expands ~10-15x in
+ *  WASM memory; capping the compressed size protects the 512 MB VM heap). */
+export const MAX_HEIC_INPUT_BYTES = 15 * 1024 * 1024;
+
+/**
+ * Magic-byte check for an ISO-BMFF `ftyp` box carrying a HEIC/HEIF brand.
+ *
+ * Inspects BOTH the major brand (bytes 8..12) AND the compatible-brands list (bytes 16..boxSize):
+ *  - any explicit HEVC/HEIC brand (`heic`, `heix`, `hevc`, …) → true (catches files with major
+ *    brand `miaf` / `mif1` and `heic` in compatible brands);
+ *  - generic major brand `mif1`/`msf1` with an explicit non-HEIC brand (`avif`, `avis`, `avci`, …)
+ *    → false (prevents misclassifying AVIF as HEIC);
+ *  - generic major brand `mif1`/`msf1` with no conflicting non-HEIC brand → true.
+ */
 export function looksLikeHeic(buf: Buffer | Uint8Array | null | undefined): boolean {
   if (!buf || buf.length < 12) return false;
   const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
   if (b.subarray(4, 8).toString('latin1') !== 'ftyp') return false;
-  return HEIC_BRANDS.has(b.subarray(8, 12).toString('latin1').toLowerCase());
+  const major = b.subarray(8, 12).toString('latin1').toLowerCase();
+  if (HEIC_SPECIFIC_BRANDS.has(major)) return true;
+
+  // Read the declared ftyp box length (clamped to available bytes and a safe header ceiling).
+  const declaredSize = b.readUInt32BE(0);
+  const boxEnd = declaredSize >= 12 ? Math.min(b.length, declaredSize, 256) : Math.min(b.length, 64);
+  const compat: string[] = [];
+  for (let off = 16; off + 4 <= boxEnd; off += 4) {
+    compat.push(b.subarray(off, off + 4).toString('latin1').toLowerCase());
+  }
+  if (compat.some(brand => HEIC_SPECIFIC_BRANDS.has(brand))) return true;
+  if (HEIF_GENERIC_BRANDS.has(major)) {
+    return !compat.some(brand => NON_HEIC_IMAGE_BRANDS.has(brand));
+  }
+  return false;
 }
 
-/** Convert HEIC/HEIF bytes to JPEG bytes. Throws if the image cannot be decoded. */
-export async function convertHeicToJpeg(heic: Buffer, quality = 0.9): Promise<Buffer> {
+/** Convert HEIC/HEIF bytes to JPEG bytes. Throws if the image cannot be decoded or exceeds the
+ *  safe WASM input cap. */
+export async function convertHeicToJpeg(heic: Buffer, quality = 0.9, maxInputBytes = MAX_HEIC_INPUT_BYTES): Promise<Buffer> {
+  if (heic.length > maxInputBytes) {
+    throw new Error(`HEIC input ${heic.length} bytes exceeds safe decode limit (${maxInputBytes})`);
+  }
   const convert = await converter();
   const out = await convert({ buffer: heic, format: 'JPEG', quality });
   return Buffer.isBuffer(out) ? out : Buffer.from(out as ArrayBuffer);

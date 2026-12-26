@@ -340,6 +340,7 @@ export async function chat(
     ? prepareMediaTurn({
         media, text: userMessage.trim(), ...(handle ? { handle } : {}), chatId,
         primary: { provider: PROVIDERS.convo, model: MODELS.convo[PROVIDERS.convo] },
+        signal: chatContext?.supersede?.signal,
         ...(mediaDeps ? { deps: mediaDeps } : {}),
       })
     : null;
@@ -476,9 +477,13 @@ export async function chat(
   // text, transcript) and what didn't load. On the legacy off path it is the old delegate note.
   const attachNote = mediaPlan ? mediaPlan.note : legacyAttachNote;
   if (attachNote) textToSend = textToSend ? `${textToSend}\n\n${attachNote}` : attachNote;
-  // Whether the model will actually see attachment content this turn (drives the reach judge: a
-  // file already in front of Convo is not "reach" and must not be force-delegated).
-  const mediaGrounded = !!mediaPlan && mediaPlan.items.some(i => i.state === 'attached' || i.state === 'text');
+  // Whether the model has visual/document attachment content in front of it this turn (drives the
+  // reach judge's media note: reading an attached photo/video/PDF/doc is NOT reach, whereas a
+  // transcribed voice memo is simply their spoken message and still needs reach when it asks for
+  // live web/inbox/account data).
+  const mediaGrounded = !!mediaPlan && mediaPlan.items.some(
+    i => i.kind !== 'audio' && (i.state === 'attached' || i.state === 'text'),
+  );
 
   // If they tapped reply on an earlier message, fold that context into the message itself so it
   // persists in history and reaches the API — not just this turn's system prompt. Thread-aware:
@@ -989,6 +994,9 @@ export async function chat(
     };
     const result = await processConvoResult({
       res, chatId, handle, chatContext, textToSend, typedText, history, media, mediaGrounded,
+      ...(mediaPlan?.recalledMedia
+        ? { recalledMedia: { media: mediaPlan.recalledMedia, ageMs: mediaPlan.recalledAgeMs ?? 0 } }
+        : {}),
       // A pass that replaces the draft after part of it went out is told what is on their screen:
       // every such pass calls through `turn.call`, so it is wrapped here, once.
       turn: {
@@ -1066,9 +1074,10 @@ export async function chat(
     // Stash this turn's media for a LATER text follow-up to recall natively (or for a deeper
     // delegate_to_ops media_scope "earlier" look). Written AFTER processConvoResult so an "earlier"
     // recall THIS turn still resolves to the PRIOR file — writing it before would let a new-media
-    // turn that references an earlier file recall the file just sent. URLs + mimeTypes only;
-    // overwrites the last stash.
-    if (handle && hasMedia(media)) void rememberMedia(handle, chatId, media);
+    // turn that references an earlier file recall the file just sent. Skip stashing if every item
+    // on this turn failed to load (never overwrite a healthy earlier stash with a dead link).
+    const anyUsable = !mediaPlan || mediaPlan.items.some(i => i.state !== 'lost');
+    if (handle && hasMedia(media) && anyUsable) void rememberMedia(handle, chatId, media);
     if (mediaPlan && (mediaPlan.state !== 'none' || mediaPlan.attachmentNote)) {
       const count = (state: string) => mediaPlan.items.filter(i => i.state === state).length;
       record({

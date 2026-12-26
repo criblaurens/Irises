@@ -291,3 +291,24 @@ test('contract: the openclaw plugin sends only fields this door knows, and forwa
   assert.ok(forwardAt > 0, 'the forward is still started, not awaited');
   assert.ok(src.indexOf('return { handled: true }') > forwardAt);
 });
+
+test('contract: mapBridgeMedia infers bucket from extension when mimeType is application/octet-stream', () => {
+  const res = parseBridgeInbound({
+    platform: 'telegram', chat_id: 123, text: '',
+    media: [
+      { path: '/home/riv/.hermes/media/IMG_0001.HEIC', mimeType: 'application/octet-stream' },
+      { path: '/home/riv/.hermes/media/clip.mp4', mimeType: 'application/octet-stream' },
+      { path: '/home/riv/.hermes/media/memo.ogg' },
+      { path: '/home/riv/.hermes/media/lease.pdf', mimeType: 'application/octet-stream' },
+    ],
+  }, NOW);
+  assert.ok(res.ok);
+  assert.equal(res.value.media.images.length, 1);
+  assert.equal(res.value.media.images[0].mimeType, 'image/heic');
+  assert.equal(res.value.media.video.length, 1);
+  assert.equal(res.value.media.video[0].mimeType, 'video/mp4');
+  assert.equal(res.value.media.audio.length, 1);
+  assert.equal(res.value.media.audio[0].mimeType, 'audio/ogg');
+  assert.equal(res.value.media.docs.length, 1);
+  assert.equal(res.value.media.docs[0].mimeType, 'application/pdf');
+});

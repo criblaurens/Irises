@@ -51,23 +51,62 @@ export interface TraceEvent {
 let seq = 0;
 const buffer: TraceEvent[] = [];
 
-function trunc(v: unknown): unknown {
-  if (typeof v === 'string') return STR_CAP > 0 && v.length > STR_CAP ? v.slice(0, STR_CAP) + `…[+${v.length - STR_CAP}]` : v;
-  if (Array.isArray(v)) return v.map(trunc);
-  if (v && typeof v === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [k, val] of Object.entries(v)) out[k] = trunc(val);
-    return out;
+const MEDIA_B64_REDACT_MIN = 256;
+const DATA_B64_URL_RE = /^(data:[^;,]+;base64,)([\s\S]+)$/i;
+const MEDIA_DATA_BLOCK_TYPES = new Set(['base64', 'audio', 'video', 'document']);
+
+function redactMediaString(s: string): string {
+  const m = DATA_B64_URL_RE.exec(s);
+  if (m && m[2].length > MEDIA_B64_REDACT_MIN) {
+    const kb = Math.max(1, Math.round((m[2].length * 3) / 4 / 1024));
+    return `${m[1]}[omitted ${m[2].length} chars (~${kb}KB)]`;
   }
-  return v;
+  return STR_CAP > 0 && s.length > STR_CAP ? s.slice(0, STR_CAP) + `…[+${s.length - STR_CAP}]` : s;
 }
 
-// Raw wire responses come straight from SDK objects: JSON-round-trip first so class
-// instances/circular refs can never blow up a reply path, THEN cap the strings.
+/** Clone, redact multi-KB binary base64 media payloads (so native multimodal turns neither OOM a
+ *  512 MB heap nor blow past MAX_TURN_JSON_CHARS on SQLite persist), and apply STR_CAP to text.
+ *  Plain text strings remain verbatim when DIAGNOSTICS_STR_CAP=0. Pure & cycle-safe. */
+function cloneForTrace(v: unknown, redactMedia: boolean, parentKey?: string, seen = new WeakSet<object>()): unknown {
+  if (typeof v === 'string') {
+    if (redactMedia) return redactMediaString(v);
+    return STR_CAP > 0 && v.length > STR_CAP ? v.slice(0, STR_CAP) + `…[+${v.length - STR_CAP}]` : v;
+  }
+  if (v == null || typeof v !== 'object') return v;
+  if (seen.has(v)) return '[circular]';
+  seen.add(v);
+  if (Array.isArray(v)) {
+    return v.map(item => cloneForTrace(item, redactMedia, undefined, seen));
+  }
+  const obj = v as Record<string, unknown>;
+  const typeVal = typeof obj.type === 'string' ? obj.type : '';
+  const isMediaDataHolder = redactMedia && (
+    MEDIA_DATA_BLOCK_TYPES.has(typeVal) || parentKey === 'input_audio'
+  );
+  const out: Record<string, unknown> = {};
+  for (const [k, val] of Object.entries(obj)) {
+    if (typeof val === 'function' || val === undefined) continue;
+    if (isMediaDataHolder && k === 'data' && typeof val === 'string' && val.length > MEDIA_B64_REDACT_MIN) {
+      const kb = Math.max(1, Math.round((val.length * 3) / 4 / 1024));
+      out[k] = `[base64 omitted: ${val.length} chars (~${kb}KB)]`;
+      continue;
+    }
+    out[k] = cloneForTrace(val, redactMedia, k, seen);
+  }
+  return out;
+}
+
+function trunc(v: unknown): unknown {
+  return cloneForTrace(v, false);
+}
+
+// Raw wire payloads come straight from SDK objects: walk & clone directly (without first
+// JSON.stringify-ing multi-MB base64 blobs), redacting binary base64 media while keeping all text
+// fields verbatim when DIAGNOSTICS_STR_CAP=0.
 function safeRaw(v: unknown): unknown {
   if (v == null) return undefined;
   try {
-    return trunc(JSON.parse(JSON.stringify(v)));
+    return cloneForTrace(v, true);
   } catch {
     return '[unserializable raw response]';
   }
@@ -80,7 +119,7 @@ export function record(ev: Omit<TraceEvent, 'id' | 'ts'>): void {
     id: ++seq,
     ts: Date.now(),
     system: ev.system ? (trunc(ev.system) as string) : undefined,
-    messages: ev.messages ? trunc(ev.messages) : undefined,
+    messages: ev.messages ? cloneForTrace(ev.messages, true) : undefined,
     response: ev.response != null ? (trunc(ev.response) as string) : ev.response,
     detail: ev.detail ? (trunc(ev.detail) as Record<string, unknown>) : undefined,
     raw: safeRaw(ev.raw),

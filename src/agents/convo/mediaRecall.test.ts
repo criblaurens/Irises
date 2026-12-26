@@ -63,3 +63,23 @@ test('a plain follow-up question inside the active window refers back; an ack or
   assert.equal(isMediaReference('reread the doc i sent', MEDIA_ACTIVE_CONTEXT_MS + 1), true, 'explicit action references still resolve inside TTL');
   assert.equal(isMediaReference('hey', 60_000), false);
 });
+
+test('language-agnostic recall recognizes Indonesian, Spanish, and non-ASCII follow-ups', () => {
+  assert.equal(isMediaReference('foto tadi isinya apa', MEDIA_ACTIVE_CONTEXT_MS + 60_000), true);
+  assert.equal(isMediaReference('baca lagi struk barusan', MEDIA_ACTIVE_CONTEXT_MS + 60_000), true);
+  assert.equal(isMediaReference('revisa el documento anterior', MEDIA_ACTIVE_CONTEXT_MS + 60_000), true);
+  assert.equal(isMediaReference('これいくら？', 60_000), true, 'non-ASCII question inside active window recalls');
+  assert.equal(isMediaReference('これいくら？', MEDIA_ACTIVE_CONTEXT_MS + 1), false, 'non-ASCII question past active window without media noun does not recall');
+  assert.equal(isMediaReference('makasih', 60_000), false, 'Indonesian ack does not recall');
+});
+
+test('a pure-audio voice memo does not clobber a fresh stashed photo', async () => {
+  const handle = `+1555${Math.floor(Math.random() * 9000000 + 1000000)}`;
+  const chatId = randomUUID();
+  await rememberMedia(handle, chatId, media({ images: [{ url: 'https://cdn/receipt.jpg', mimeType: 'image/jpeg' }] }));
+  await rememberMedia(handle, chatId, media({ audio: [{ url: 'https://cdn/voice.ogg', mimeType: 'audio/ogg' }] }));
+  const got = await recallMedia(handle, chatId);
+  assert.ok(got);
+  assert.equal(got!.media.images.length, 1, 'prior photo survives a voice-memo turn');
+  assert.equal(got!.media.images[0].url, 'https://cdn/receipt.jpg');
+});

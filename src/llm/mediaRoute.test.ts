@@ -125,3 +125,49 @@ test('mediaRequestRoute carries per-lane models and allows document fallback', (
   assert.equal(q.modelOverrides.openrouter, 'google/gemini-3.6-flash:nitro');
   assert.equal(q.allowDocumentFallback, true);
 });
+
+test('an unconfigured primary lane never wins over a configured lane', () => {
+  // Keyless openrouter primary on an Anthropic-only box must pick anthropic (leaving video
+  // honestly unviewable) rather than attaching video on a keyless lane whose fallback is blocked.
+  const vid = resolveMediaRoute({
+    kinds: ['video'], primary: primary('openrouter', 'deepseek/deepseek-v4-flash'),
+    env: {}, configured: can(['anthropic']),
+  });
+  assert.equal(vid.provider, 'anthropic');
+  assert.equal(vid.capabilities.video, false);
+
+  // Keyless anthropic primary on an OpenRouter-only box routes straight to openrouter.
+  const img = resolveMediaRoute({
+    kinds: ['image'], primary: primary('anthropic', 'claude-sonnet-5'),
+    env: {}, configured: can(['openrouter']),
+  });
+  assert.equal(img.provider, 'openrouter');
+  assert.equal(img.model, 'google/gemini-3.6-flash:nitro');
+});
+
+test('a text-only openai-compatible host model does not claim vision unless overridden', () => {
+  // Host engine running deepseek-chat on openai lane with anthropic available → route image to anthropic.
+  const switched = resolveMediaRoute({
+    kinds: ['image'], primary: primary('openai', 'deepseek-chat'),
+    env: {}, configured: can(['openai', 'anthropic']),
+  });
+  assert.equal(switched.provider, 'anthropic');
+  assert.equal(switched.capabilities.image, true);
+
+  // Only text-only openai lane configured → honest image: false instead of 400ing the host endpoint.
+  const onlyText = resolveMediaRoute({
+    kinds: ['image'], primary: primary('openai', 'deepseek-chat'),
+    env: {}, configured: can(['openai']),
+  });
+  assert.equal(onlyText.provider, 'openai');
+  assert.equal(onlyText.capabilities.image, false);
+
+  // Explicit CONVO_MEDIA_MODEL_OPENAI override restores vision capability on the openai lane.
+  const pinned = resolveMediaRoute({
+    kinds: ['image'], primary: primary('openai', 'deepseek-chat'),
+    env: { CONVO_MEDIA_MODEL_OPENAI: 'gpt-4o' }, configured: can(['openai']),
+  });
+  assert.equal(pinned.provider, 'openai');
+  assert.equal(pinned.model, 'gpt-4o');
+  assert.equal(pinned.capabilities.image, true);
+});

@@ -70,10 +70,10 @@ export function readReachWord(text: string | null | undefined): ReachVerdict {
 // Earned verdicts only: a failure is never cached, so the next reader of that text gets a fresh try.
 const cache = new Map<string, ReachVerdict>();
 const inflight = new Map<string, Promise<ReachVerdict>>();
-let override: ((text: string) => ReachVerdict) | null = null;
+let override: ((text: string, opts?: { hasAttachedMedia?: boolean }) => ReachVerdict) | null = null;
 
 /** Test seam: every reader gets this function's answer, with no lane, cache or call involved. */
-export function setReachJudgeForTests(fn: ((text: string) => ReachVerdict) | null): void {
+export function setReachJudgeForTests(fn: ((text: string, opts?: { hasAttachedMedia?: boolean }) => ReachVerdict) | null): void {
   override = fn;
 }
 
@@ -136,7 +136,7 @@ export function warmReachClassify(ctx: ReachCtx, text: string): void {
 
 /** The verdict if it is already known, `undefined` while a call is still out. Never waits. */
 export function peekReachVerdict(text: string, hasAttachedMedia = false): ReachVerdict | undefined {
-  if (override) return override(text);
+  if (override) return override(text, { hasAttachedMedia });
   const key = keyFor({ chatId: '', hasAttachedMedia }, text);
   if (!reachCacheKey(text)) return 'failed';
   const hit = cache.get(key);
@@ -147,7 +147,7 @@ export function peekReachVerdict(text: string, hasAttachedMedia = false): ReachV
 
 /** The verdict, awaiting a call in flight or making one. Never throws. */
 export async function readReachVerdict(ctx: ReachCtx, text: string): Promise<ReachVerdict> {
-  if (override) return override(text);
+  if (override) return override(text, { hasAttachedMedia: ctx.hasAttachedMedia === true });
   if (!reachCacheKey(text)) return 'failed';
   const key = keyFor(ctx, text);
   const hit = cache.get(key);

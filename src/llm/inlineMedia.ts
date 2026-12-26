@@ -11,7 +11,10 @@ import type { LlmRequest, LlmContentBlock } from './types.js';
 
 // Base64 inflates ~33%, and the VM heap is capped (--max-old-space-size). Cap the RAW bytes (checked
 // BEFORE encoding, so oversized media is never base64-encoded into memory). Over cap ⇒ skip + log.
-const MAX_MEDIA_BYTES = Number(process.env.LLM_MAX_MEDIA_BYTES || 10 * 1024 * 1024);
+function maxMediaBytes(env: NodeJS.ProcessEnv = process.env): number {
+  const n = Number(env.LLM_MAX_MEDIA_BYTES);
+  return Number.isFinite(n) && n > 0 ? n : 10 * 1024 * 1024;
+}
 
 export interface FetchedMedia { base64: string; mime: string; bytes: number }
 type MediaFetcher = (url: string, fallbackMime: string) => Promise<FetchedMedia | null>;
@@ -25,18 +28,34 @@ export type MediaFetchFailure =
   | { ok: false; failure: 'network' };
 export type MediaFetchOutcome = { ok: true; media: FetchedMedia } | MediaFetchFailure;
 
-/** Fetch a remote media URL, returning its base64 + resolved mime, or a TYPED failure. */
-export async function fetchMediaDetailed(url: string, fallbackMime: string): Promise<MediaFetchOutcome> {
+/** Fetch a remote or local media reference, returning its base64 + resolved mime, or a TYPED failure. */
+export async function fetchMediaDetailed(
+  url: string,
+  fallbackMime: string,
+  opts: { signal?: AbortSignal; timeoutMs?: number; maxBytes?: number; env?: NodeJS.ProcessEnv } = {},
+): Promise<MediaFetchOutcome> {
+  const cap = opts.maxBytes ?? maxMediaBytes(opts.env);
   let resp: Response;
   try {
-    resp = await fetchMediaRef(url);
+    resp = await fetchMediaRef(url, { signal: opts.signal, timeoutMs: opts.timeoutMs });
   } catch (err) {
     console.warn('[llm] media fetch error:', err);
     return { ok: false, failure: 'network' };
   }
+  if (resp.status === 413) {
+    console.warn(`[llm] media fetch reported oversize (413) for ${url.slice(0, 80)}`);
+    return { ok: false, failure: 'oversize', bytes: cap + 1 };
+  }
   if (!resp.ok) {
     console.warn(`[llm] media fetch failed (${resp.status}) for ${url.slice(0, 80)}`);
     return { ok: false, failure: 'http', status: resp.status };
+  }
+  // Reject obviously oversized remote payloads before buffering them into the 512 MB heap.
+  const declaredLen = Number(resp.headers.get('content-length') || 0);
+  if (Number.isFinite(declaredLen) && declaredLen > cap) {
+    console.warn(`[llm] media content-length ${Math.round(declaredLen / 1024)}KB exceeds ${Math.round(cap / 1024)}KB cap — skipping ${url.slice(0, 80)}`);
+    try { await resp.body?.cancel(); } catch { /* ignore */ }
+    return { ok: false, failure: 'oversize', bytes: declaredLen };
   }
   let buf: Buffer;
   try {
@@ -45,8 +64,8 @@ export async function fetchMediaDetailed(url: string, fallbackMime: string): Pro
     console.warn('[llm] media body read error:', err);
     return { ok: false, failure: 'network' };
   }
-  if (buf.byteLength > MAX_MEDIA_BYTES) {
-    console.warn(`[llm] media ${Math.round(buf.byteLength / 1024)}KB exceeds ${Math.round(MAX_MEDIA_BYTES / 1024)}KB cap — skipping ${url.slice(0, 80)}`);
+  if (buf.byteLength > cap) {
+    console.warn(`[llm] media ${Math.round(buf.byteLength / 1024)}KB exceeds ${Math.round(cap / 1024)}KB cap — skipping ${url.slice(0, 80)}`);
     return { ok: false, failure: 'oversize', bytes: buf.byteLength };
   }
   const mime = (resp.headers.get('content-type') || '').split(';')[0].trim() || fallbackMime;
